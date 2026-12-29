@@ -1,5 +1,7 @@
 import {
+  bigserial,
   boolean,
+  date,
   doublePrecision,
   integer,
   jsonb,
@@ -8,6 +10,7 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  uuid,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -297,3 +300,60 @@ export const userTasks = pgTable(
   },
   (t) => [uniqueIndex('user_tasks_user_ext_idx').on(t.userId, t.externalId)]
 );
+
+export const userProfiles = pgTable('user_profiles', {
+  id: text('id').primaryKey(),
+  firstName: text('first_name').notNull().default(''),
+  lastName: text('last_name').notNull().default(''),
+  username: text('username').notNull().unique(),
+  birthDate: date('birth_date'),
+  email: text('email').unique(),
+  avatarUrl: text('avatar_url').notNull().default(''),
+  emailVerified: boolean('email_verified').notNull().default(false),
+  provider: text('provider').notNull().default('email'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const emailVerificationCodes = pgTable('email_verification_codes', {
+  id: serial('id').primaryKey(),
+  email: text('email').notNull(),
+  code: text('code').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  used: boolean('used').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const passwordResetCodes = pgTable('password_reset_codes', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  email: text('email').notNull(),
+  code: text('code').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  used: boolean('used').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const authLogs = pgTable('auth_logs', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  userId: uuid('user_id'),
+  email: text('email'),
+  eventType: text('event_type').notNull(),
+  status: text('status').notNull(), // 'success' | 'failed' | 'pending'
+  errorMessage: text('error_message'),
+  ipAddress: text('ip_address'),
+  userAgent: text('user_agent'),
+  metadata: jsonb('metadata').$type<Record<string, unknown>>(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const enviromentVariables = pgTable('enviroment_variables', {
+  id: serial('id').primaryKey(),
+  key: text('key').notNull().unique(),
+  value: text('value').notNull().default(''),
+  isSecret: boolean('is_secret').notNull().default(true),
+  description: text('description').notNull().default(''),
+  category: text('category').notNull().default('general'),
+  updatedBy: text('updated_by').notNull().default(''),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});

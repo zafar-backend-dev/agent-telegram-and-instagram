@@ -8,6 +8,11 @@ import { createApiApp } from './src/server/app.ts';
 import { ensureDatabaseSchemaReady, isDatabaseConfigured } from './src/db/index.ts';
 import { appendDiagnosticLog } from './src/db/agentSecrets.ts';
 import { autostartConnectedUserbots } from './src/server/telegramAgent.ts';
+import { startAuthLogCleanupSchedule } from './src/server/authRoutes.ts';
+import {
+  loadEnvVariablesFromDb,
+  startEnvVariablesRefreshSchedule,
+} from './src/db/envVariablesStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,6 +25,12 @@ async function startServer() {
   await ensureDatabaseSchemaReady().catch((err) => {
     console.warn('[DB] Startup migration warning:', err instanceof Error ? err.message : err);
   });
+
+  const envLoad = await loadEnvVariablesFromDb(true).catch((err) => {
+    console.warn('[enviroment_variables] Startup load warning:', err instanceof Error ? err.message : err);
+    return { ok: false, loadedCount: 0, source: 'memory' as const };
+  });
+  console.log(`[ENV] Loaded ${envLoad.loadedCount} variable(s) from ${envLoad.source}.`);
 
   const app = createApiApp();
 
@@ -97,6 +108,8 @@ async function startServer() {
     setTimeout(() => {
       void autostartConnectedUserbots();
     }, 1500);
+    startAuthLogCleanupSchedule();
+    startEnvVariablesRefreshSchedule();
   });
 }
 

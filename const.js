@@ -187,6 +187,12 @@ export function getServerConfig() {
       projectRef: readServerEnv('SUPABASE_PROJECT_REF') || SUPABASE_PROJECT_REF,
       url: readServerEnv('SUPABASE_URL') || SUPABASE_URL,
       publishableKey: readServerEnv('SUPABASE_PUBLISHABLE_KEY') || SUPABASE_PUBLISHABLE_KEY,
+      serviceRoleKey: readServerEnv('SUPABASE_SERVICE_ROLE_KEY'),
+    },
+    brevo: {
+      apiKey: readServerEnv('BREVO_API_KEY'),
+      senderEmail: readServerEnv('BREVO_SENDER_EMAIL') || 'codebyzplatform@gmail.com',
+      senderName: readServerEnv('BREVO_SENDER_NAME') || 'Agent',
     },
     db: {
       host: readServerEnv('SQL_HOST') || parsedUrlHost || DB_DEFAULTS.host,
@@ -221,6 +227,10 @@ export function getServerConfig() {
     },
     admin: {
       apiToken: readServerEnv('ADMIN_API_TOKEN'),
+      emails: readServerEnv('ADMIN_EMAILS')
+        .split(',')
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean),
     },
   };
 }

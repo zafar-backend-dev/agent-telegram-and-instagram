@@ -125,6 +125,7 @@ export function Sidebar({
             </NavLink>
           );
         })}
+
       </nav>
 
       {/* Bottom account */}

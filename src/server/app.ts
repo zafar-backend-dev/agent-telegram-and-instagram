@@ -2,7 +2,11 @@ import 'dotenv/config';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { getServerConfig, sanitizeApiRequestPath } from '../../const.js';
-import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
+import { getUserProfileById, isProfileComplete } from '../db/authStore.ts';
+import { requireAuth, isAdminEmail, type AuthRequest } from '../middleware/auth.ts';
+import { registerAuthRoutes } from './authRoutes.ts';
+import { registerEnvRoutes } from './envRoutes.ts';
+import { ensureEnvVariablesLoaded } from '../db/envVariablesStore.ts';
 import {
   appendAgentChatMessageForUser,
   clearAgentChatMessagesForUser,
@@ -195,24 +199,54 @@ export function createApiApp(): express.Express {
     next();
   });
 
+  // --- Hydrate non-DB environment variables from public.enviroment_variables ---
+  app.use(async (_req: Request, _res: Response, next: NextFunction) => {
+    try {
+      await ensureEnvVariablesLoaded();
+    } catch {
+      // Non-fatal; continue with existing process.env
+    }
+    next();
+  });
+
+  // --- Register Supabase Auth + Brevo + Admin Auth Logs routes ---
+  registerAuthRoutes(app);
+
+  // --- Register DB-backed Environment Variables Admin routes ---
+  registerEnvRoutes(app);
+
   // --- Authenticated User Profile ---
   app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { dbUser, displayName } = await resolveAuthUser(req);
+      const verifiedEmail = req.user?.email_verified
+        ? req.user.email || dbUser.email
+        : undefined;
+      const profile = await getUserProfileById(req.user?.uid || dbUser.uid, verifiedEmail);
       const nameParts = (dbUser.displayName || displayName).split(/\s+/);
-      const firstName = nameParts[0] || 'Foydalanuvchi';
-      const lastName = nameParts.slice(1).join(' ');
+      const firstName = profile?.firstName || nameParts[0] || 'Foydalanuvchi';
+      const lastName = profile?.lastName || nameParts.slice(1).join(' ');
+      const email = profile?.email || dbUser.email || req.user?.email || '';
+      const profileCompleted = isProfileComplete(profile);
+      const provider: 'google' | 'email' =
+        profile?.provider === 'email' || req.user?.authProvider === 'email' ? 'email' : 'google';
+
       res.json({
         ok: true,
         user: {
-          id: dbUser.uid,
+          id: req.user?.uid || dbUser.uid,
           firstName,
           lastName,
-          username: dbUser.email || '',
-          email: dbUser.email || '',
-          photoUrl: dbUser.photoUrl || undefined,
-          provider: 'google',
+          username: profile?.username || '',
+          birthDate: profile?.birthDate || null,
+          email,
+          photoUrl: profile?.avatarUrl || dbUser.photoUrl || req.user?.picture || undefined,
+          emailVerified: profile ? profile.emailVerified : Boolean(req.user?.email_verified),
+          profileCompleted,
+          isAdmin: isAdminEmail(email),
+          provider,
         },
+        profileCompleted,
         localBackendAllowed: isLocalBackendAllowed(req),
       });
     } catch (error) {

@@ -59,6 +59,8 @@ import {
 
 interface AgentChatViewProps {
   onNotify?: (tone: 'success' | 'error' | 'info', message: string) => void;
+  isRouteActive?: boolean;
+  routeAgentId?: string;
 }
 
 const PERSONA_TO_EMP_ID: Record<AgentPersonaId, string> = {
@@ -136,8 +138,13 @@ const TEAM_CHECKIN_TEMPLATES: Array<{
   },
 ];
 
-export function AgentChatView({ onNotify }: AgentChatViewProps) {
-  const { agentId: routeAgentId } = useParams<{ agentId?: string }>();
+export function AgentChatView({
+  onNotify,
+  isRouteActive = true,
+  routeAgentId: propRouteAgentId,
+}: AgentChatViewProps) {
+  const params = useParams<{ agentId?: string }>();
+  const routeAgentId = propRouteAgentId ?? params.agentId;
   const navigate = useNavigate();
   const rootRef = useRef<HTMLDivElement | null>(null);
 
@@ -342,16 +349,18 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
 
   // Sync route param -> selected employee
   useEffect(() => {
-    if (!routeAgentId) return;
+    if (!isRouteActive || !routeAgentId) return;
     const hit = employees.find((e) => e.id === routeAgentId || e.personaId === routeAgentId);
     if (hit && hit.id !== activeEmployeeId) {
       setActiveEmployeeId(hit.id);
       setVoicePopupOpen(true);
     }
-  }, [routeAgentId, employees, activeEmployeeId]);
+  }, [isRouteActive, routeAgentId, employees, activeEmployeeId]);
 
-  // Live clock synced to minute changes (prevents unnecessary 1s full-tree re-renders)
+  // Live clock synced to minute changes (paused while route is hidden)
   useEffect(() => {
+    if (!isRouteActive) return;
+    setNow(new Date());
     const t = window.setInterval(() => {
       setNow((prev) => {
         const next = new Date();
@@ -361,7 +370,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
       });
     }, 15_000);
     return () => window.clearInterval(t);
-  }, []);
+  }, [isRouteActive]);
 
   // Silent backend snapshot for AnalyticsModal
   useEffect(() => {
@@ -500,6 +509,13 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
     },
     [onNotify, pushNotification, stopSpeaking]
   );
+
+  // Stop audio playback immediately when switching away from 3D Ofis
+  useEffect(() => {
+    if (!isRouteActive) {
+      stopSpeaking();
+    }
+  }, [isRouteActive, stopSpeaking]);
 
   // Cleanup chat, history pagination, rAF & speech streams on unmount
   useEffect(() => {
@@ -1026,7 +1042,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
           lowQuality={settings.lowQuality}
           resetCameraSignal={resetCameraSignal}
           colleaguePair={colleaguePair}
-          paused={historyOpen || tasksOpen || agentsAdminOpen || settingsOpen || analyticsOpen}
+          paused={!isRouteActive || historyOpen || tasksOpen || agentsAdminOpen || settingsOpen || analyticsOpen}
           onSelectEmployee={(id) => callEmployee(id, true, false)}
           onActivityChange={handleActivityChange}
           onPostureChange={handlePostureChange}
@@ -1047,11 +1063,13 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         />
       )}
 
-      {/* Subtle radial edge vignette matching atmospheric reference */}
-      <div
-        className="pointer-events-none absolute inset-0 z-[2] bg-[radial-gradient(ellipse_at_center,transparent_58%,rgba(5,9,22,0.55)_100%)]"
-        aria-hidden="true"
-      />
+      {isRouteActive ? (
+        <>
+          {/* Subtle radial edge vignette matching atmospheric reference */}
+          <div
+            className="pointer-events-none absolute inset-0 z-[2] bg-[radial-gradient(ellipse_at_center,transparent_58%,rgba(5,9,22,0.55)_100%)]"
+            aria-hidden="true"
+          />
 
       {/* Explicit Gemini TTS Error Banner (no silent fallback, no Turkish TTS) */}
       {ttsError ? (
@@ -1264,6 +1282,8 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         snapshot={snapshot}
         onClose={() => setAnalyticsOpen(false)}
       />
+        </>
+      ) : null}
     </div>
   );
 }

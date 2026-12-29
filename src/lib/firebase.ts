@@ -7,6 +7,7 @@ import {
 } from 'firebase/auth';
 import { resolveApiUrl } from '../../const.js';
 import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
+import { getSessionAccessToken } from './sessionToken';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -22,12 +23,16 @@ export async function authFetch(
   input: string,
   init: RequestInit = {}
 ): Promise<Response> {
-  await auth.authStateReady();
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Avval tizimga kiring.');
+  const sessionToken = getSessionAccessToken();
+  let token = sessionToken || '';
+  if (!token) {
+    await auth.authStateReady();
+    const user = auth.currentUser;
+    if (!user) {
+      throw new Error('Avval tizimga kiring.');
+    }
+    token = await user.getIdToken();
   }
-  const token = await user.getIdToken();
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {

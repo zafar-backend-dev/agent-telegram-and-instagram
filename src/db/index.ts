@@ -50,6 +50,11 @@ export const MANAGED_TABLES = [
   'user_agents',
   'agent_memory',
   'user_tasks',
+  'user_profiles',
+  'email_verification_codes',
+  'password_reset_codes',
+  'auth_logs',
+  'enviroment_variables',
 ] as const;
 
 export function resolveShouldUseSsl(
@@ -529,6 +534,85 @@ export async function ensureDatabaseSchemaOnPool(pool: Pool): Promise<void> {
       "updated_at" timestamptz DEFAULT now() NOT NULL
     )`,
     `CREATE UNIQUE INDEX IF NOT EXISTS "user_tasks_user_ext_idx" ON "public"."user_tasks" ("user_id", "external_id")`,
+    `CREATE TABLE IF NOT EXISTS "public"."user_profiles" (
+      "id" text PRIMARY KEY NOT NULL,
+      "first_name" text DEFAULT '' NOT NULL,
+      "last_name" text DEFAULT '' NOT NULL,
+      "username" text NOT NULL UNIQUE,
+      "birth_date" date,
+      "email" text UNIQUE,
+      "avatar_url" text DEFAULT '' NOT NULL,
+      "email_verified" boolean DEFAULT false NOT NULL,
+      "provider" text DEFAULT 'email' NOT NULL,
+      "created_at" timestamptz DEFAULT now() NOT NULL,
+      "updated_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'user_profiles'
+          AND column_name = 'id' AND data_type = 'uuid'
+      ) AND NOT EXISTS (
+        SELECT 1 FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+          ON tc.constraint_name = kcu.constraint_name
+          AND tc.table_schema = kcu.table_schema
+        WHERE tc.table_schema = 'public' AND tc.table_name = 'user_profiles'
+          AND tc.constraint_type = 'FOREIGN KEY' AND kcu.column_name = 'id'
+      ) THEN
+        ALTER TABLE "public"."user_profiles" ALTER COLUMN "id" TYPE text USING "id"::text;
+      END IF;
+    EXCEPTION WHEN others THEN
+      NULL;
+    END $$`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "user_profiles_username_lower_idx" ON "public"."user_profiles" (lower("username"))`,
+    `CREATE INDEX IF NOT EXISTS "user_profiles_email_lower_idx" ON "public"."user_profiles" (lower("email"))`,
+    `CREATE TABLE IF NOT EXISTS "public"."email_verification_codes" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "email" text NOT NULL,
+      "code" text NOT NULL,
+      "expires_at" timestamptz NOT NULL,
+      "used" boolean DEFAULT false NOT NULL,
+      "created_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS "email_verification_codes_email_created_idx" ON "public"."email_verification_codes" (lower("email"), "created_at" DESC)`,
+    `CREATE TABLE IF NOT EXISTS "public"."password_reset_codes" (
+      "id" bigserial PRIMARY KEY NOT NULL,
+      "email" text NOT NULL,
+      "code" text NOT NULL,
+      "expires_at" timestamptz NOT NULL,
+      "used" boolean DEFAULT false NOT NULL,
+      "created_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS "password_reset_codes_email_created_idx" ON "public"."password_reset_codes" (lower("email"), "created_at" DESC)`,
+    `CREATE TABLE IF NOT EXISTS "public"."auth_logs" (
+      "id" bigserial PRIMARY KEY NOT NULL,
+      "user_id" uuid,
+      "email" text,
+      "event_type" text NOT NULL,
+      "status" text NOT NULL,
+      "error_message" text,
+      "ip_address" text,
+      "user_agent" text,
+      "metadata" jsonb,
+      "created_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS "auth_logs_created_at_idx" ON "public"."auth_logs" ("created_at" DESC)`,
+    `CREATE INDEX IF NOT EXISTS "auth_logs_email_lower_idx" ON "public"."auth_logs" (lower("email"))`,
+    `CREATE INDEX IF NOT EXISTS "auth_logs_event_status_idx" ON "public"."auth_logs" ("event_type", "status")`,
+    `CREATE TABLE IF NOT EXISTS "public"."enviroment_variables" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "key" text NOT NULL UNIQUE,
+      "value" text DEFAULT '' NOT NULL,
+      "is_secret" boolean DEFAULT true NOT NULL,
+      "description" text DEFAULT '' NOT NULL,
+      "category" text DEFAULT 'general' NOT NULL,
+      "updated_by" text DEFAULT '' NOT NULL,
+      "created_at" timestamptz DEFAULT now() NOT NULL,
+      "updated_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "enviroment_variables_key_idx" ON "public"."enviroment_variables" ("key")`,
   ];
 
   for (const sql of statements) {

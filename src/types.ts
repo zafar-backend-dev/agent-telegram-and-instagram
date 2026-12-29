@@ -16,10 +16,61 @@ export interface AuthUser {
   firstName: string;
   lastName: string;
   username: string;
+  birthDate?: string | null;
   phoneMasked?: string;
   photoUrl?: string;
   email?: string;
-  provider: 'google';
+  emailVerified?: boolean;
+  profileCompleted?: boolean;
+  isAdmin?: boolean;
+  provider: 'google' | 'email';
+}
+
+export type AuthEventType =
+  | 'login_attempt'
+  | 'login_success'
+  | 'login_failed'
+  | 'signup_attempt'
+  | 'signup_success'
+  | 'signup_failed'
+  | 'email_code_sent'
+  | 'email_code_verified'
+  | 'email_code_failed'
+  | 'email_code_expired'
+  | 'email_code_resent'
+  | 'username_check'
+  | 'username_available'
+  | 'username_taken'
+  | 'google_oauth_start'
+  | 'google_oauth_success'
+  | 'google_oauth_failed'
+  | 'password_reset_request'
+  | 'password_reset_code_sent'
+  | 'password_reset_code_verified'
+  | 'password_reset_code_failed'
+  | 'password_reset_success'
+  | 'password_reset_failed'
+  | 'logout';
+
+export interface AuthLogItem {
+  id: number;
+  userId: string | null;
+  email: string | null;
+  eventType: AuthEventType;
+  status: 'success' | 'failed' | 'pending';
+  errorMessage: string | null;
+  ipAddress: string | null;
+  userAgent: string | null;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface AuthLogsPage {
+  logs: AuthLogItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
 }
 
 export type LogLevel = 'INFO' | 'SUCCESS' | 'WARNING' | 'ERROR';

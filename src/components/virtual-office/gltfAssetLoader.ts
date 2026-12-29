@@ -63,13 +63,18 @@ interface CachedModelTemplate {
 const modelTemplateCache = new Map<string, CachedModelTemplate>();
 const modelInflightCache = new Map<string, Promise<CachedModelTemplate>>();
 
-// Persistent IndexedDB store: survives full page reloads so the 4 models are fetched once!
+// Persistent IndexedDB + Cache API stores: survive full page reloads so the 4 models are fetched once!
 const IDB_NAME = 'agent_vo_models_db_v1';
 const IDB_STORE = 'models';
+const CACHE_API_NAME = 'agent-vo-models-v1';
+const PERSISTED_FLAG_KEY = 'agent_vo_models_persisted_v1';
+
+let openDbPromise: Promise<IDBDatabase | null> | null = null;
 
 function openModelsDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (openDbPromise) return openDbPromise;
+  openDbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(IDB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -79,11 +84,16 @@ function openModelsDb(): Promise<IDBDatabase | null> {
         }
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onerror = () => {
+        openDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      openDbPromise = null;
       resolve(null);
     }
   });
+  return openDbPromise;
 }
 
 async function readModelFromIdb(key: string): Promise<ArrayBuffer | null> {
@@ -128,6 +138,73 @@ async function writeModelToIdb(key: string, buffer: ArrayBuffer): Promise<void> 
   }
 }
 
+async function readModelFromCacheApi(key: string): Promise<ArrayBuffer | null> {
+  try {
+    if (typeof caches === 'undefined') return null;
+    const cache = await caches.open(CACHE_API_NAME);
+    const match = await cache.match(key);
+    if (!match || !match.ok) return null;
+    const buf = await match.arrayBuffer();
+    return buf.byteLength > 0 ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeModelToCacheApi(key: string, buffer: ArrayBuffer): Promise<void> {
+  try {
+    if (typeof caches === 'undefined') return;
+    const cache = await caches.open(CACHE_API_NAME);
+    const response = new Response(buffer, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      },
+    });
+    await cache.put(key, response);
+  } catch {
+    // Silently ignore Cache API quota/privacy errors
+  }
+}
+
+const persistedUrlSet = new Set<string>();
+
+function readPersistedFlagSet(): Set<string> {
+  const out = new Set<string>(persistedUrlSet);
+  try {
+    const raw = window.localStorage.getItem(PERSISTED_FLAG_KEY);
+    if (!raw) return out;
+    const arr = JSON.parse(raw) as unknown;
+    if (Array.isArray(arr)) {
+      arr.forEach((item) => {
+        if (typeof item === 'string' && item) out.add(item);
+      });
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return out;
+}
+
+function markModelUrlPersisted(cleanUrl: string): void {
+  persistedUrlSet.add(cleanUrl);
+  try {
+    const existing = readPersistedFlagSet();
+    existing.add(cleanUrl);
+    window.localStorage.setItem(PERSISTED_FLAG_KEY, JSON.stringify([...existing]));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/** Returns true if the normalized URL is known to be persisted in IndexedDB / Cache API from an earlier visit. */
+export function isAgentModelPersisted(url: string): boolean {
+  const normalized = normalizeAgentModelUrl(url);
+  if (!isSafeModelUrl(normalized)) return false;
+  return readPersistedFlagSet().has(normalized);
+}
+
 /** Always map known agent model URLs (legacy /models/ or GitHub links) to fast local /agents/ files. */
 export function normalizeAgentModelUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -147,6 +224,17 @@ export function isAgentModelCached(url: string, targetHeight = 1.75): boolean {
   const normalized = normalizeAgentModelUrl(url);
   if (!isSafeModelUrl(normalized)) return false;
   return modelTemplateCache.has(getCacheKey(normalized, targetHeight));
+}
+
+/** Returns true if every default agent model is either in memory or persisted on disk (IDB / Cache API). */
+export function areAllAgentModelsWarm(
+  entries: ReadonlyArray<{ url: string; targetHeight?: number }> = DEFAULT_AGENT_MODEL_PRELOAD_LIST
+): boolean {
+  if (entries.length === 0) return true;
+  return entries.every(({ url, targetHeight = 1.75 }) => {
+    const norm = normalizeAgentModelUrl(url);
+    return isAgentModelCached(norm, targetHeight) || isAgentModelPersisted(norm);
+  });
 }
 
 let sharedDracoLoader: DRACOLoader | null = null;
@@ -452,16 +540,27 @@ function fetchModelTemplate(url: string, targetHeight = 1.75): Promise<CachedMod
 
   const promise = (async () => {
     try {
-      // 1) Try persistent IndexedDB binary cache first (survives page reloads!)
+      // 1) Try persistent IndexedDB first, then Cache API fallback (both survive full reloads!)
       let buffer = await readModelFromIdb(cleanUrl);
+      if (!buffer) {
+        buffer = await readModelFromCacheApi(cleanUrl);
+        if (buffer) {
+          void writeModelToIdb(cleanUrl, buffer.slice(0));
+        }
+      }
       if (!buffer) {
         const resp = await fetch(cleanUrl, { cache: 'force-cache' });
         if (!resp.ok) {
           throw new Error(`Failed to fetch model ${cleanUrl}: ${resp.status}`);
         }
         buffer = await resp.arrayBuffer();
-        // Save a copy asynchronously without blocking rendering
-        void writeModelToIdb(cleanUrl, buffer.slice(0));
+        // Persist copies into BOTH IndexedDB and Cache API asynchronously without blocking render
+        void Promise.all([
+          writeModelToIdb(cleanUrl, buffer.slice(0)),
+          writeModelToCacheApi(cleanUrl, buffer.slice(0)),
+        ]).then(() => markModelUrlPersisted(cleanUrl));
+      } else {
+        markModelUrlPersisted(cleanUrl);
       }
       const tpl = await parseArrayBuffer(buffer);
       modelTemplateCache.set(key, tpl);
@@ -477,7 +576,7 @@ function fetchModelTemplate(url: string, targetHeight = 1.75): Promise<CachedMod
 
 /**
  * Loads a real 3D human character model using FBXLoader (.fbx) or GLTFLoader (Meshopt + Draco + WebP).
- * Backed by a persistent global memory cache so route switches & remounts reuse parsed models instantly.
+ * Backed by a persistent global memory cache + IndexedDB + Cache API so models load once and reuse instantly.
  */
 export function loadAgentModel(url: string, targetHeight = 1.75): Promise<LoadedAgentModel> {
   const key = getCacheKey(url, targetHeight);
@@ -488,21 +587,41 @@ export function loadAgentModel(url: string, targetHeight = 1.75): Promise<Loaded
   return fetchModelTemplate(url, targetHeight).then((tpl) => instantiateFromTemplate(tpl));
 }
 
+let preloadRunning = false;
+
 /**
- * Idempotently preloads all agent 3D models into memory cache once in the background.
- * Safe to call repeatedly — concurrent and already-cached entries are skipped automatically.
+ * Idempotently preloads all agent 3D models sequentially in the background so heavy FBX/GLB
+ * parsing never freezes the UI thread on initial load.
  */
 export function preloadAgentModels(
   entries: ReadonlyArray<{ url: string; targetHeight?: number }> = DEFAULT_AGENT_MODEL_PRELOAD_LIST
 ): void {
-  entries.forEach(({ url, targetHeight = 1.75 }) => {
-    if (!isSafeModelUrl(url)) return;
+  if (preloadRunning) return;
+  const queue = entries.filter(({ url, targetHeight = 1.75 }) => {
+    if (!isSafeModelUrl(url)) return false;
     const key = getCacheKey(url, targetHeight);
-    if (modelTemplateCache.has(key) || modelInflightCache.has(key)) return;
-    void fetchModelTemplate(url, targetHeight).catch(() => {
-      // Ignore background preload failures; UI will retry cleanly when entering /agent-chat
-    });
+    return !modelTemplateCache.has(key) && !modelInflightCache.has(key);
   });
+  if (queue.length === 0) return;
+
+  preloadRunning = true;
+  void (async () => {
+    try {
+      for (const { url, targetHeight = 1.75 } of queue) {
+        const key = getCacheKey(url, targetHeight);
+        if (modelTemplateCache.has(key) || modelInflightCache.has(key)) continue;
+        try {
+          await fetchModelTemplate(url, targetHeight);
+        } catch {
+          // Ignore background preload failures; UI will retry cleanly when entering /agent-chat
+        }
+        // Yield to main thread between heavy parses so UI stays silky responsive
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
+      }
+    } finally {
+      preloadRunning = false;
+    }
+  })();
 }
 
 /** Finds a matching animation clip action by fuzzy keyword list (e.g., ['idle'], ['walk'], ['type']) */

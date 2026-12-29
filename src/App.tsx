@@ -10,6 +10,9 @@ import {
 import { Menu, Loader2, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { useAuth } from './context/AuthContext';
 import { LoginView } from './views/LoginView';
+import { SignUpView } from './views/SignUpView';
+import { ForgotPasswordView } from './views/ForgotPasswordView';
+import { CompleteProfileView } from './views/CompleteProfileView';
 import type {
   DashboardState,
   GroupSettings,
@@ -124,6 +127,7 @@ function AppLayout({
   state,
   toasts,
   onDismissToast,
+  onNotify,
 }: {
   mobileMenuOpen: boolean;
   setMobileMenuOpen: (v: boolean) => void;
@@ -132,9 +136,19 @@ function AppLayout({
   state: DashboardState;
   toasts: ToastItem[];
   onDismissToast: (id: string) => void;
+  onNotify: (tone: ToastItem['tone'], message: string) => void;
 }) {
   const { pathname } = useLocation();
   const { user, signOut } = useAuth();
+  const isOfficeRoute = pathname.startsWith('/agent-chat');
+  const officeRouteAgentId = isOfficeRoute ? pathname.split('/').filter(Boolean)[1] : undefined;
+  const [officeMounted, setOfficeMounted] = useState(isOfficeRoute);
+
+  useEffect(() => {
+    if (isOfficeRoute) {
+      setOfficeMounted(true);
+    }
+  }, [isOfficeRoute]);
 
   const breadcrumbSegments = (() => {
     const parts = pathname.split('/').filter(Boolean);
@@ -223,21 +237,36 @@ function AppLayout({
           </div>
         </header>
 
-        {pathname.startsWith('/agent-chat') ? (
-          <div className="relative h-[calc(100vh-4rem)] w-full flex-1 overflow-hidden">
-            <Outlet />
-          </div>
-        ) : (
-          <div className="flex-1 overflow-y-auto overflow-x-hidden print:overflow-visible">
-            <main
-              className={`mx-auto w-full px-4 py-7 transition-all duration-200 sm:px-6 lg:px-8 lg:py-8 ${
-                sidebarCollapsed ? 'max-w-[1440px]' : 'max-w-[1320px]'
-              }`}
+        <div className="relative h-[calc(100vh-4rem)] w-full flex-1 overflow-hidden print:h-auto print:overflow-visible">
+          {officeMounted && (
+            <div
+              aria-hidden={!isOfficeRoute}
+              className={
+                isOfficeRoute
+                  ? 'h-full w-full'
+                  : 'invisible pointer-events-none absolute inset-0 -z-10'
+              }
             >
-              <Outlet />
-            </main>
-          </div>
-        )}
+              <AgentChatView
+                isRouteActive={isOfficeRoute}
+                routeAgentId={officeRouteAgentId}
+                onNotify={onNotify}
+              />
+            </div>
+          )}
+
+          {!isOfficeRoute && (
+            <div className="relative z-10 h-full overflow-y-auto overflow-x-hidden print:overflow-visible">
+              <main
+                className={`mx-auto w-full px-4 py-7 transition-all duration-200 sm:px-6 lg:px-8 lg:py-8 ${
+                  sidebarCollapsed ? 'max-w-[1440px]' : 'max-w-[1320px]'
+                }`}
+              >
+                <Outlet />
+              </main>
+            </div>
+          )}
+        </div>
       </div>
 
       <ToastStack toasts={toasts} onDismiss={onDismissToast} />
@@ -246,7 +275,7 @@ function AppLayout({
 }
 
 function RequireAuth({ children }: { children: ReactElement }) {
-  const { loading, authenticated } = useAuth();
+  const { loading, authenticated, profileCompleted } = useAuth();
   const location = useLocation();
 
   if (loading) {
@@ -265,6 +294,10 @@ function RequireAuth({ children }: { children: ReactElement }) {
         replace
       />
     );
+  }
+
+  if (!profileCompleted && location.pathname !== '/complete-profile') {
+    return <Navigate to="/complete-profile" replace />;
   }
 
   return children;
@@ -299,8 +332,9 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const hydratedFromServerRef = useRef(false);
 
-  // Preload the 4 compressed 3D agent models once right after initial paint
+  // Preload the 4 compressed 3D agent models once after authentication & initial paint
   useEffect(() => {
+    if (!authenticated) return;
     const win = window as Window & {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
       cancelIdleCallback?: (id: number) => void;
@@ -311,7 +345,7 @@ export default function App() {
     }
     const timer = window.setTimeout(() => preloadAgentModels(), 180);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [authenticated]);
 
   const userId = user?.id ?? '';
   const lastFocusSyncRef = useRef(0);
@@ -422,6 +456,9 @@ export default function App() {
   return (
     <Routes>
       <Route path="/login" element={<LoginView />} />
+      <Route path="/signup" element={<SignUpView />} />
+      <Route path="/forgot-password" element={<ForgotPasswordView />} />
+      <Route path="/complete-profile" element={<CompleteProfileView />} />
 
       <Route
         element={
@@ -436,20 +473,24 @@ export default function App() {
               onDismissToast={(id) =>
                 setToasts((prev) => prev.filter((t) => t.id !== id))
               }
+              onNotify={pushToast}
             />
           </RequireAuth>
         }
       >
         <Route index element={<Navigate to="/agent-chat" replace />} />
+        <Route path="3d-ofis" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="admin/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="admin" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="auth-logs/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="auth-logs" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="env-settings/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="env-settings" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="env/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="env" element={<Navigate to="/agent-chat" replace />} />
 
-        <Route
-          path="agent-chat"
-          element={<AgentChatView onNotify={pushToast} />}
-        />
-        <Route
-          path="agent-chat/:agentId"
-          element={<AgentChatView onNotify={pushToast} />}
-        />
+        <Route path="agent-chat" element={null} />
+        <Route path="agent-chat/:agentId" element={null} />
 
         <Route
           path="vazifalar"

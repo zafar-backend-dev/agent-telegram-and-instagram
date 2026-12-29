@@ -28,6 +28,12 @@ export interface ServerConfig {
     projectRef: string;
     url: string;
     publishableKey: string;
+    serviceRoleKey: string;
+  };
+  brevo: {
+    apiKey: string;
+    senderEmail: string;
+    senderName: string;
   };
   db: {
     host: string;
@@ -62,6 +68,7 @@ export interface ServerConfig {
   };
   admin: {
     apiToken: string;
+    emails: string[];
   };
 }
 

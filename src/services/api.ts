@@ -12,6 +12,7 @@ import type {
 } from '../types';
 import { INITIAL_STATE } from '../data/defaults';
 import { auth } from '../lib/firebase';
+import { getSessionAccessToken } from '../lib/sessionToken';
 
 const RAW_API_BASE =
   ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_URL) || '';
@@ -21,15 +22,20 @@ export function resolveApiUrl(input: string): string {
 }
 
 async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  await auth.authStateReady();
   const url = resolveApiUrl(input);
   const buildHeaders = async (forceRefresh: boolean) => {
     const headers = new Headers(init.headers);
     headers.set('X-Requested-With', 'AgentDashboard');
-    const currentUser = auth.currentUser;
-    if (currentUser) {
-      const idToken = await currentUser.getIdToken(forceRefresh);
-      headers.set('Authorization', `Bearer ${idToken}`);
+    const sessionToken = getSessionAccessToken();
+    if (sessionToken) {
+      headers.set('Authorization', `Bearer ${sessionToken}`);
+    } else {
+      await auth.authStateReady();
+      const currentUser = auth.currentUser;
+      if (currentUser) {
+        const idToken = await currentUser.getIdToken(forceRefresh);
+        headers.set('Authorization', `Bearer ${idToken}`);
+      }
     }
     if (typeof init.body === 'string' && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
@@ -43,7 +49,7 @@ async function apiFetch(input: string, init: RequestInit = {}): Promise<Response
     headers: await buildHeaders(false),
   });
 
-  if (res.status === 401 && auth.currentUser) {
+  if (res.status === 401 && !getSessionAccessToken() && auth.currentUser) {
     return fetch(url, {
       ...init,
       cache: 'no-store',

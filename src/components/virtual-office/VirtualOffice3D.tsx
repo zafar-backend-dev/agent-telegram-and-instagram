@@ -3,9 +3,11 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   applyWorldAxisBoneDelta,
+  areAllAgentModelsWarm,
   createSunsetOfficeEnvironment,
   findAnimationAction,
   isAgentModelCached,
+  isAgentModelPersisted,
   loadAgentModel,
   normalizeAgentModelUrl,
   restoreRigRestQuats,
@@ -52,16 +54,42 @@ export interface VirtualOffice3DProps {
 
 type CameraMode = 'fps' | 'orbit';
 
-function detectSoftwareGl(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
+let cachedSoftwareGlProbe: boolean | null = null;
+function probeSoftwareGl(): boolean {
+  if (cachedSoftwareGlProbe !== null) return cachedSoftwareGlProbe;
+  if (typeof document === 'undefined') return false;
   try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) {
+      cachedSoftwareGlProbe = true;
+      return true;
+    }
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    if (!ext) return false;
-    const renderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '').toLowerCase();
-    return /swiftshader|llvmpipe|software|mesa offscreen|subzero/.test(renderer);
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '').toLowerCase();
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    cachedSoftwareGlProbe = /swiftshader|llvmpipe|softpipe|software|mesa offscreen|subzero|basic render/.test(gpu);
+    return cachedSoftwareGlProbe;
+  } catch {
+    cachedSoftwareGlProbe = false;
+    return false;
+  }
+}
+
+function isLowPowerViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const cores = navigator.hardwareConcurrency || 4;
+    const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+    return window.innerWidth < 900 || cores <= 4 || (typeof mem === 'number' && mem <= 4);
   } catch {
     return false;
   }
 }
+
+// Once initial model download finishes during a session, never show the loading pill again.
+let sessionModelsLoadedOnce = false;
 
 function resolveDefaultModelUrl(emp: VirtualEmployee): string {
   if (emp.glbUrl && emp.glbUrl.trim().length > 0) return normalizeAgentModelUrl(emp.glbUrl);
@@ -110,7 +138,20 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [webglError, setWebglError] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraMode>('fps');
-  const [loadProgress, setLoadProgress] = useState({ loaded: 0, total: employees.length });
+  const [loadProgress, setLoadProgress] = useState(() => {
+    const entries = employees.map((e) => ({
+      url: resolveDefaultModelUrl(e),
+      targetHeight: e.modelHeight ?? (e.gender === 'female' ? 1.71 : 1.75),
+    }));
+    const warm = sessionModelsLoadedOnce || areAllAgentModelsWarm(entries);
+    if (warm) sessionModelsLoadedOnce = true;
+    const cachedCount = entries.filter((e) => isAgentModelCached(e.url, e.targetHeight)).length;
+    return {
+      loaded: warm ? employees.length : cachedCount,
+      total: employees.length,
+      showIndicator: !warm && cachedCount < employees.length,
+    };
+  });
   const pausedRef = useRef(paused);
   const loopControlRef = useRef<{ syncPause: () => void } | null>(null);
 
@@ -253,20 +294,22 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
     const container = containerRef.current;
     if (!container) return;
 
+    const isSoftware = probeSoftwareGl();
+    const isLowPower = isLowPowerViewport();
+    const perfLow = lowQuality || isSoftware || isLowPower;
+
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: !lowQuality,
+        antialias: !perfLow,
         alpha: false,
-        powerPreference: lowQuality ? 'low-power' : 'default',
+        powerPreference: perfLow ? 'low-power' : 'default',
       });
     } catch {
       setWebglError(true);
       return;
     }
 
-    const isSoftware = detectSoftwareGl(renderer.getContext());
-    const perfLow = lowQuality || isSoftware;
     renderer.setPixelRatio(perfLow ? 1 : Math.min(window.devicePixelRatio || 1, 1.25));
     renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -346,8 +389,8 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
     const sunKey = new THREE.DirectionalLight(0xffb874, perfLow ? 1.95 : 1.72);
     sunKey.position.set(-6.5, 4.4, 2.5);
     sunKey.castShadow = !perfLow;
-    sunKey.shadow.mapSize.set(perfLow ? 256 : 1024, perfLow ? 256 : 1024);
-    sunKey.shadow.radius = 2;
+    sunKey.shadow.mapSize.set(perfLow ? 256 : 512, perfLow ? 256 : 512);
+    sunKey.shadow.radius = 1.5;
     sunKey.shadow.camera.near = 0.5;
     sunKey.shadow.camera.far = 20;
     sunKey.shadow.camera.left = -7.5;
@@ -491,10 +534,16 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
     const makeHaloRing = (radius: number, y: number, z: number) => {
       const hg = new THREE.Group();
       hg.position.set(0.3, y, z);
-      const housing = new THREE.Mesh(new THREE.TorusGeometry(radius, 0.056, 14, 64), ringFrameMat);
+      const housing = new THREE.Mesh(
+        new THREE.TorusGeometry(radius, 0.056, perfLow ? 8 : 12, perfLow ? 32 : 48),
+        ringFrameMat
+      );
       housing.rotation.x = Math.PI / 2;
       hg.add(housing);
-      const glow = new THREE.Mesh(new THREE.TorusGeometry(radius, 0.036, 10, 64), ringGlowMat);
+      const glow = new THREE.Mesh(
+        new THREE.TorusGeometry(radius, 0.036, perfLow ? 6 : 8, perfLow ? 32 : 48),
+        ringGlowMat
+      );
       glow.rotation.x = Math.PI / 2;
       glow.position.y = -0.026;
       hg.add(glow);
@@ -651,7 +700,7 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
     scene.add(stand);
 
     const chromeGlobe = new THREE.Mesh(
-      new THREE.SphereGeometry(0.28, perfLow ? 16 : 24, perfLow ? 12 : 18),
+      new THREE.SphereGeometry(0.28, perfLow ? 12 : 18, perfLow ? 10 : 14),
       new THREE.MeshStandardMaterial({
         color: 0xdbeafe,
         roughness: 0.18,
@@ -678,12 +727,19 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
     let disposed = false;
     const totalCount = employees.length;
     const loadedIds = new Set<string>();
+    const allPersisted = employees.every((emp) => isAgentModelPersisted(resolveDefaultModelUrl(emp)));
     employees.forEach((emp) => {
       const u = resolveDefaultModelUrl(emp);
       const h = emp.modelHeight ?? (emp.gender === 'female' ? 1.71 : 1.75);
       if (isAgentModelCached(u, h)) loadedIds.add(emp.id);
     });
-    setLoadProgress({ loaded: loadedIds.size, total: totalCount });
+    const suppressIndicator = sessionModelsLoadedOnce || allPersisted || loadedIds.size >= totalCount;
+    if (suppressIndicator) sessionModelsLoadedOnce = true;
+    setLoadProgress({
+      loaded: loadedIds.size,
+      total: totalCount,
+      showIndicator: !suppressIndicator,
+    });
 
     employees.forEach((emp, i) => {
       const rig = buildWorkstationRig(
@@ -748,11 +804,25 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
           }
 
           loadedIds.add(emp.id);
-          setLoadProgress({ loaded: loadedIds.size, total: totalCount });
+          if (loadedIds.size >= totalCount) {
+            sessionModelsLoadedOnce = true;
+          }
+          setLoadProgress((prev) => ({
+            loaded: loadedIds.size,
+            total: totalCount,
+            showIndicator: prev.showIndicator && loadedIds.size < totalCount,
+          }));
         })
         .catch(() => {
           loadedIds.add(emp.id);
-          setLoadProgress({ loaded: loadedIds.size, total: totalCount });
+          if (loadedIds.size >= totalCount) {
+            sessionModelsLoadedOnce = true;
+          }
+          setLoadProgress((prev) => ({
+            loaded: loadedIds.size,
+            total: totalCount,
+            showIndicator: prev.showIndicator && loadedIds.size < totalCount,
+          }));
         });
     });
     rigsMapRef.current = rigsMap;
@@ -915,6 +985,7 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
     const deskObstacles = employees.map((e) => ({ x: e.seatPos[0], z: e.seatPos[2] - 0.52 }));
 
     let rafId = 0;
+    let softTimerId = 0;
     let loopRunning = false;
     let lastRenderAt = 0;
     const clock = new THREE.Clock();
@@ -928,7 +999,48 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      if (softTimerId) {
+        window.clearTimeout(softTimerId);
+        softTimerId = 0;
+      }
       renderer.setAnimationLoop(null);
+    };
+
+    const afterDraw = (cb: () => void) => {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (gl && typeof gl.fenceSync === 'function') {
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+        const poll = () => {
+          if (shouldPause()) {
+            if (sync) gl.deleteSync(sync);
+            stopLoop();
+            return;
+          }
+          const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.ALREADY_SIGNALED;
+          if (state === gl.UNSIGNALED) {
+            softTimerId = window.setTimeout(poll, 6);
+          } else {
+            if (sync) gl.deleteSync(sync);
+            softTimerId = window.setTimeout(cb, 80);
+          }
+        };
+        softTimerId = window.setTimeout(poll, 6);
+      } else {
+        softTimerId = window.setTimeout(cb, 90);
+      }
+    };
+
+    const scheduleNextFrame = () => {
+      if (shouldPause()) {
+        stopLoop();
+        return;
+      }
+      if (isSoftware) {
+        afterDraw(animate);
+      } else {
+        rafId = requestAnimationFrame(animate);
+      }
     };
 
     const animate = () => {
@@ -936,12 +1048,14 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
         stopLoop();
         return;
       }
-      rafId = requestAnimationFrame(animate);
 
       const nowMs = performance.now();
       const effectiveFps = perfLow ? 24 : propsRef.current.fpsTarget;
       const targetInterval = 1000 / effectiveFps - 1;
-      if (nowMs - lastRenderAt < targetInterval) return;
+      if (!isSoftware && nowMs - lastRenderAt < targetInterval) {
+        rafId = requestAnimationFrame(animate);
+        return;
+      }
       lastRenderAt = nowMs;
 
       const dt = Math.min(clock.getDelta(), 0.08);
@@ -1317,6 +1431,7 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
       });
 
       renderer.render(scene, camera);
+      scheduleNextFrame();
     };
 
     const syncLoop = () => {
@@ -1329,6 +1444,7 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
         // Flush accumulated elapsed delta so characters don't jump after pausing
         clock.getDelta();
         lastRenderAt = 0;
+        onResize();
         rafId = requestAnimationFrame(animate);
       }
     };
@@ -1480,42 +1596,44 @@ const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
         aria-label="AGENT AI Virtual Office 3D sahna"
       />
 
-      {/* Camera mode toggle (WASD ↔ Orbit) */}
-      <div className="fixed left-1/2 top-4 z-20 hidden -translate-x-1/2 items-center gap-2 rounded-full border border-white/15 bg-slate-950/50 px-2.5 py-1 text-[11px] font-medium tracking-wide text-slate-200/95 backdrop-blur-md md:flex">
-        <div className="flex items-center rounded-full bg-white/10 p-0.5">
-          <button
-            type="button"
-            onClick={() => setCameraMode('fps')}
-            className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition ${
-              cameraMode === 'fps' ? 'bg-blue-500 text-white shadow' : 'text-slate-300 hover:text-white'
-            }`}
-          >
-            WASD
-          </button>
-          <button
-            type="button"
-            onClick={() => setCameraMode('orbit')}
-            className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition ${
-              cameraMode === 'orbit' ? 'bg-blue-500 text-white shadow' : 'text-slate-300 hover:text-white'
-            }`}
-          >
-            Orbit
-          </button>
+      {/* Camera mode toggle (WASD ↔ Orbit) — absolute + translucent solid surface (no WebGL blur stall) */}
+      {!paused && (
+        <div className="absolute left-1/2 top-4 z-20 hidden -translate-x-1/2 items-center gap-2 rounded-full border border-white/15 bg-slate-950/82 px-2.5 py-1 text-[11px] font-medium tracking-wide text-slate-200/95 md:flex">
+          <div className="flex items-center rounded-full bg-white/10 p-0.5">
+            <button
+              type="button"
+              onClick={() => setCameraMode('fps')}
+              className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition ${
+                cameraMode === 'fps' ? 'bg-blue-500 text-white shadow' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              WASD
+            </button>
+            <button
+              type="button"
+              onClick={() => setCameraMode('orbit')}
+              className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition ${
+                cameraMode === 'orbit' ? 'bg-blue-500 text-white shadow' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Orbit
+            </button>
+          </div>
+          <span className="pointer-events-none text-white/30">·</span>
+          <span className="pointer-events-none">
+            {cameraMode === 'fps'
+              ? 'WASD yurish · Sichqoncha qarash · Bosish chat · R reset'
+              : 'Sudrab aylantirish · G‘ildirak zoom · Bosish chat'}
+          </span>
         </div>
-        <span className="pointer-events-none text-white/30">·</span>
-        <span className="pointer-events-none">
-          {cameraMode === 'fps'
-            ? 'WASD yurish · Sichqoncha qarash · Bosish chat · R reset'
-            : 'Sudrab aylantirish · G‘ildirak zoom · Bosish chat'}
-        </span>
-      </div>
+      )}
 
-      {/* Unified non-blocking glassmorphism loading indicator (hidden immediately once cached!) */}
-      {loadProgress.loaded < loadProgress.total && (
+      {/* One-time non-blocking loading indicator: strictly shown on first uncached load only */}
+      {!paused && loadProgress.showIndicator && loadProgress.loaded < loadProgress.total && (
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-none fixed left-1/2 top-14 z-20 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-sky-400/30 bg-slate-950/75 px-4 py-1.5 text-[11.5px] font-medium text-sky-100 shadow-lg backdrop-blur-md"
+          className="pointer-events-none absolute left-1/2 top-14 z-20 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-sky-400/30 bg-slate-950/88 px-4 py-1.5 text-[11.5px] font-medium text-sky-100 shadow-lg"
         >
           <span className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-sky-300/30 border-t-sky-400" />
           <span>3D agentlar yuklanmoqda</span>
