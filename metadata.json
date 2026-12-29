@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis Userbot Dashboard",
+  "description": "Telegram userbot uchun zamonaviy boshqaruv paneli: profil, AI sozlamalari, reaksiyalar, guruhlar, media, xotira va real-time loglar.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,11 +1,30 @@
-<div align="center">
+# Agent
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Telegram AI agent uchun yagona boshqaruv paneli (React + Vite + Express + Cloud SQL PostgreSQL + GramJS MTProto).
 
-  <h1>Built with AI Studio</h2>
+## Ishga tushirish
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+```bash
+npm i
+npm run dev
+```
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+Ishlab chiqarish (production) uchun:
 
-</div>
+```bash
+npm run build
+npm start
+```
+
+## Tekshiruv
+
+```bash
+npm run lint
+npm run build
+```
+
+## Asosiy imkoniyatlar
+- Google orqali kirish (Firebase Auth)
+- Shaxsiy Telegram akkaunt ulanishi (`Sozlamalar → Telegram`)
+- OmniRoute va cheksiz Gemini API kalitlar rotatsiyasi (`Sozlamalar → AI va Kalitlar`)
+- Barcha sozlamalar, guruhlar, reaksiyalar, suhbat xotirasi va loglar Cloud SQL (PostgreSQL) bazasida saqlanadi

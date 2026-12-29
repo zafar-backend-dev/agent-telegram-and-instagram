@@ -1,0 +1,414 @@
+export type NavSection =
+  | 'overview'
+  | 'profile'
+  | 'reactions'
+  | 'groups'
+  | 'memory'
+  | 'logs'
+  | 'report'
+  | 'agent-chat'
+  | 'database'
+  | 'settings';
+
+export interface AuthUser {
+  id: string;
+  firstName: string;
+  lastName: string;
+  username: string;
+  phoneMasked?: string;
+  photoUrl?: string;
+  email?: string;
+  provider: 'google';
+}
+
+export type LogLevel = 'INFO' | 'SUCCESS' | 'WARNING' | 'ERROR';
+
+export type MentionRule =
+  | 'mention_only'
+  | 'mention_or_reply'
+  | 'all_messages'
+  | 'keywords';
+
+export type AiProviderMode = 'auto' | 'omniroute' | 'gemini_pool';
+
+export type GeminiKeyStatus = 'active' | 'cooldown' | 'invalid';
+
+export interface GeminiKeyItem {
+  id: number;
+  label: string;
+  keyMask: string;
+  enabled: boolean;
+  status: GeminiKeyStatus;
+  cooldownUntil: string | null;
+  lastError: string;
+  successCount: number;
+  errorCount: number;
+  lastUsedAt: string | null;
+}
+
+export interface PublicServerConfig {
+  aiProviderMode: AiProviderMode;
+  omniRouteUrl: string;
+  omniRouteModel: string;
+  omniRouteApiKeyMask: string;
+  geminiModel: string;
+  geminiKeysCount: number;
+  geminiActiveKeysCount: number;
+  telegramApiIdConfigured: boolean;
+  telegramApiHashConfigured: boolean;
+  telegramSessionConfigured: boolean;
+  telegramConnected: boolean;
+  telegramRuntimeOnline: boolean;
+  telegramPhoneMasked: string;
+  telegramAccountName: string;
+  telegramUsername: string;
+  omniRouteApiKeyConfigured: boolean;
+  pexelsApiKeyConfigured: boolean;
+  pexelsApiKeyMask: string;
+  connectedMode: 'cloudsql';
+}
+
+export interface ConfigUpdatePayload {
+  aiProviderMode?: AiProviderMode;
+  telegramApiId?: string;
+  telegramApiHash?: string;
+  omniRouteUrl?: string;
+  omniRouteApiKey?: string;
+  omniRouteModel?: string;
+  geminiModel?: string;
+  pexelsApiKey?: string;
+  clearFields?: string[];
+}
+
+export interface StatusCheckResult {
+  ok: boolean;
+  errorType?:
+    | 'HTTPS Xatolik'
+    | 'Authorization failed'
+    | 'Serverga ulanib bo‘lmadi';
+  message?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  data?: {
+    ok?: boolean;
+    running?: boolean;
+    uptimeSeconds?: number;
+  };
+}
+
+export interface BotStatus {
+  running: boolean;
+  connectedAccount: string;
+  phoneMasked: string;
+  uptimeSeconds: number;
+  messagesToday: number;
+  messagesTotal: number;
+  reactionsToday: number;
+  reactionsTotal: number;
+  activeGroups: number;
+  avgResponseMs: number;
+  lastActivityAt: string;
+  hourlyActivity: Array<{
+    hour: string;
+    messages: number;
+    reactions: number;
+  }>;
+}
+
+export interface ProfileSettings {
+  firstName: string;
+  lastName: string;
+  username: string;
+  bio: string;
+  autoAvatarEnabled: boolean;
+  pexelsKeywords: string[];
+  changeIntervalMinutes: number;
+  currentAvatarUrl: string;
+  lastChangedAt: string;
+  rotationStyle: 'random' | 'sequential' | 'time_of_day';
+}
+
+export interface AISettings {
+  omniRouteUrl: string;
+  apiKey: string;
+  modelName: string;
+  systemPrompt: string;
+  temperature: number;
+  maxTokens: number;
+  contextWindow: number;
+  typingSimulation: boolean;
+}
+
+export interface ReactionRule {
+  id: string;
+  enabled: boolean;
+  triggerText: string;
+  responseType: 'emoji' | 'text' | 'both';
+  emoji: string;
+  replyText: string;
+  delaySeconds: number;
+  matchMode: 'contains' | 'exact' | 'regex';
+}
+
+export interface ReactionSettings {
+  enabled: boolean;
+  globalDelaySeconds: number;
+  cooldownSeconds: number;
+  quietHoursEnabled: boolean;
+  quietStart: string;
+  quietEnd: string;
+  telegramEmojis?: string[];
+  telegramEmojisSyncedAt?: string;
+  rules: ReactionRule[];
+}
+
+export interface TelegramGroup {
+  id: string;
+  title: string;
+  username: string;
+  enabled: boolean;
+  mentionRuleOverride: MentionRule | 'default';
+  memberCount: number;
+  messagesHandled: number;
+  lastMessageAt: string;
+}
+
+export interface GroupSettings {
+  enabled: boolean;
+  replyInPrivateGroups?: boolean;
+  defaultMentionRule: MentionRule;
+  triggerKeywords: string[];
+  ignoreBots: boolean;
+  maxReplyPerMinute: number;
+  groups: TelegramGroup[];
+}
+
+export type MediaTypeKey = 'image' | 'gif' | 'sticker' | 'voice' | 'video';
+
+export interface MediaCapability {
+  key: MediaTypeKey;
+  title: string;
+  description: string;
+  enabled: boolean;
+  autoTranscribeOrDescribe: boolean;
+  maxSizeMb: number;
+  maxDurationSec?: number;
+  engine: string;
+  processedCount: number;
+}
+
+export interface ConversationMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  time: string;
+  mediaTag?: string;
+  senderName?: string;
+}
+
+export interface ConversationRecord {
+  id: string;
+  chatTitle: string;
+  chatType: 'private' | 'group' | 'channel';
+  username: string;
+  messageCount: number;
+  lastActive: string;
+  summary: string;
+  messages: ConversationMessage[];
+}
+
+export interface ReactionMemoryRecord {
+  id: string;
+  chatTitle: string;
+  senderName: string;
+  triggerMessage: string;
+  reactionApplied: string;
+  replySent?: string;
+  delayUsedSec: number;
+  timestamp: string;
+}
+
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  level: LogLevel;
+  module: string;
+  message: string;
+}
+
+export interface FullReportChatRow {
+  id: string;
+  chatTitle: string;
+  chatType: 'private' | 'group' | 'channel';
+  username: string;
+  messageCount: number;
+  storedMessages: number;
+  mediaCount: number;
+  lastActive: string;
+  summary: string;
+}
+
+export interface FullReportData {
+  generatedAt: string;
+  running: boolean;
+  chats: {
+    total: number;
+    private: number;
+    group: number;
+    channel: number;
+    totalMessages: number;
+    storedMessages: number;
+    rows: FullReportChatRow[];
+  };
+  mediaBreakdown: Array<{ label: string; count: number }>;
+  reactions: {
+    totalEvents: number;
+    incomingFromTelegram: number;
+    sentByAgent: number;
+    activeRules: number;
+    totalRules: number;
+    topEmojis: Array<{ emoji: string; count: number }>;
+  };
+  groups: {
+    total: number;
+    active: number;
+    privateTotal: number;
+    privateActive: number;
+  };
+  logs: {
+    total: number;
+    byLevel: Record<LogLevel, number>;
+    recent: LogEntry[];
+  };
+  aiKeys: {
+    total: number;
+    active: number;
+    cooldown: number;
+    invalid: number;
+    successCalls: number;
+    errorCalls: number;
+  };
+}
+
+export interface DashboardState {
+  status: BotStatus;
+  profile: ProfileSettings;
+  ai: AISettings;
+  reactions: ReactionSettings;
+  groups: GroupSettings;
+  media: MediaCapability[];
+  conversations: ConversationRecord[];
+  reactionMemory: ReactionMemoryRecord[];
+  logs: LogEntry[];
+  uiPrefs?: {
+    sidebarCollapsed?: boolean;
+  };
+}
+
+export type AgentPersonaId = 'commander' | 'analyst' | 'scout' | 'sentinel';
+
+export type AgentChatRequestMode = 'auto' | AgentPersonaId;
+
+export interface AgentSkippedAttempt {
+  provider: string;
+  label: string;
+  reason: string;
+}
+
+export interface AgentChatSnapshot {
+  generatedAt: string;
+  running: boolean;
+  telegramOnline: boolean;
+  chatsTotal: number;
+  messagesTotal: number;
+  messagesToday: number;
+  reactionsTotal: number;
+  reactionsToday: number;
+  mediaTotal: number;
+  activeGroups: number;
+  totalGroups: number;
+  logsTotal: number;
+  errorLogsCount: number;
+  warningLogsCount: number;
+  avgResponseMs: number;
+  uptimeSeconds: number;
+  accountHandle: string;
+  accountEmail: string;
+  geminiModel: string;
+  activeKeysCount: number;
+  cooldownKeysCount: number;
+  invalidKeysCount: number;
+  totalKeysCount: number;
+  hourlyActivity: Array<{
+    hour: string;
+    messages: number;
+    reactions: number;
+  }>;
+  mediaBreakdown: Array<{ label: string; count: number }>;
+  topEmojis: Array<{ emoji: string; count: number }>;
+  recentTimeline: LogEntry[];
+  successCallsTotal: number;
+  errorCallsTotal: number;
+}
+
+export interface AgentChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+  agentId?: AgentPersonaId;
+  provider?: 'omniroute' | 'gemini_pool';
+  model?: string;
+  keyLabel?: string;
+  latencyMs?: number;
+  skippedAttempts?: AgentSkippedAttempt[];
+  isError?: boolean;
+}
+
+export interface AgentChatResponseData {
+  reply: string;
+  agentId: AgentPersonaId;
+  provider: 'omniroute' | 'gemini_pool';
+  model: string;
+  keyLabel?: string;
+  latencyMs: number;
+  skippedAttempts: AgentSkippedAttempt[];
+  keys: GeminiKeyItem[];
+  snapshot: AgentChatSnapshot;
+}
+
+export type DatabaseSslMode = 'auto' | 'require' | 'disable';
+
+export interface DatabaseTableStat {
+  name: string;
+  rowCount: number;
+  rlsEnabled: boolean;
+}
+
+export interface DatabaseProbeData {
+  ok: boolean;
+  message?: string;
+  latencyMs: number;
+  database?: string;
+  user?: string;
+  version?: string;
+  tableCount?: number;
+  tables?: DatabaseTableStat[];
+}
+
+export interface DatabaseConfigPublic {
+  configured: boolean;
+  connected: boolean;
+  host: string;
+  port: number;
+  dbName: string;
+  user: string;
+  hasPassword: boolean;
+  sslMode: DatabaseSslMode;
+  supabaseUrl: string;
+  latencyMs?: number;
+  version?: string;
+  tableCount?: number;
+  tables: DatabaseTableStat[];
+  errorMessage?: string;
+}

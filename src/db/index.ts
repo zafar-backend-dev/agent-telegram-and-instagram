@@ -1,0 +1,469 @@
+import 'dotenv/config';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { Pool, type PoolConfig } from 'pg';
+import * as schema from './schema.ts';
+
+declare global {
+  var _postgresPool: Pool | undefined;
+}
+
+export interface DbConnectionInput {
+  host: string;
+  port?: number;
+  database: string;
+  user: string;
+  password: string;
+  sslMode?: 'auto' | 'require' | 'disable';
+}
+
+export interface DbTableStat {
+  name: string;
+  rowCount: number;
+  rlsEnabled: boolean;
+}
+
+export interface DbProbeResult {
+  ok: boolean;
+  message?: string;
+  latencyMs: number;
+  database?: string;
+  user?: string;
+  version?: string;
+  tableCount?: number;
+  tables?: DbTableStat[];
+}
+
+export const MANAGED_TABLES = [
+  'users',
+  'agent_settings',
+  'gemini_api_keys',
+  'dashboard_configs',
+  'reaction_rules',
+  'telegram_groups',
+  'conversations',
+  'reaction_memory',
+  'app_logs',
+  'agent_chat_messages',
+] as const;
+
+export function resolveShouldUseSsl(
+  target: string,
+  sslMode: 'auto' | 'require' | 'disable' | string = 'auto'
+): boolean {
+  const mode = String(sslMode || 'auto').trim().toLowerCase();
+  if (mode === 'true' || mode === '1' || mode === 'require') return true;
+  if (mode === 'false' || mode === '0' || mode === 'disable') return false;
+  const lower = target.toLowerCase();
+  return (
+    lower.includes('.supabase.co') ||
+    lower.includes('.pooler.supabase.com') ||
+    lower.includes('sslmode=require') ||
+    lower.includes('sslmode=verify-ca') ||
+    lower.includes('sslmode=verify-full') ||
+    lower.includes('.neon.tech')
+  );
+}
+
+function normalizeConnectionStringForSsl(
+  rawUrl: string,
+  useSsl: boolean
+): string {
+  if (!useSsl || !rawUrl) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.searchParams.has('sslmode')) {
+      parsed.searchParams.delete('sslmode');
+      return parsed.toString();
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl
+      .replace(/([?&])sslmode=[^&]*&?/i, (_match, sep: string) =>
+        sep === '?' ? '?' : ''
+      )
+      .replace(/[?&]$/, '');
+  }
+}
+
+function readActiveConfigFromEnv(): {
+  configured: boolean;
+  poolConfig: PoolConfig | null;
+} {
+  const rawDatabaseUrl = (process.env['DATABASE_URL'] || '').trim();
+  const rawSqlHost = (process.env['SQL_HOST'] || '').trim();
+  const rawSqlDbName = (process.env['SQL_DB_NAME'] || '').trim();
+  const rawSqlUser = (process.env['SQL_USER'] || '').trim();
+  const rawSqlPassword = process.env['SQL_PASSWORD'] || '';
+  const rawSqlPort = Number(process.env['SQL_PORT'] || 5432);
+  const rawSqlSsl = (process.env['SQL_SSL'] || '').trim().toLowerCase();
+
+  const configured = Boolean(
+    rawDatabaseUrl || (rawSqlHost && rawSqlDbName && rawSqlUser)
+  );
+  if (!configured) {
+    return { configured: false, poolConfig: null };
+  }
+
+  const useSsl = resolveShouldUseSsl(`${rawDatabaseUrl} ${rawSqlHost}`, rawSqlSsl);
+  const ssl = useSsl ? { rejectUnauthorized: false } : undefined;
+  const isServerless = Boolean(
+    process.env['VERCEL'] || process.env['AWS_LAMBDA_FUNCTION_NAME']
+  );
+  const poolMax = isServerless ? 3 : 10;
+  const idleTimeoutMillis = isServerless ? 10000 : 30000;
+  const preferStructured = Boolean(rawSqlHost && rawSqlDbName && rawSqlUser && rawSqlPassword);
+
+  const poolConfig: PoolConfig =
+    rawDatabaseUrl && !preferStructured
+      ? {
+          connectionString: normalizeConnectionStringForSsl(rawDatabaseUrl, useSsl),
+          ssl,
+          max: poolMax,
+          connectionTimeoutMillis: 15000,
+          idleTimeoutMillis,
+          allowExitOnIdle: isServerless,
+        }
+      : {
+          host: rawSqlHost,
+          port: Number.isFinite(rawSqlPort) && rawSqlPort > 0 ? rawSqlPort : 5432,
+          user: rawSqlUser,
+          password: rawSqlPassword,
+          database: rawSqlDbName,
+          ssl,
+          max: poolMax,
+          connectionTimeoutMillis: 15000,
+          idleTimeoutMillis,
+          allowExitOnIdle: isServerless,
+        };
+
+  return { configured: true, poolConfig };
+}
+
+function createNoOpDb(): ReturnType<typeof drizzle<typeof schema>> {
+  const noOp = {
+    findMany: async () => [],
+    findFirst: async () => null,
+    findUnique: async () => null,
+    create: async (d: { data?: unknown }) => d?.data ?? {},
+    update: async (d: { data?: unknown }) => d?.data ?? {},
+    delete: async () => ({}),
+  };
+  return new Proxy(
+    {},
+    {
+      get: (_, prop) =>
+        prop === 'query'
+          ? new Proxy({}, { get: () => noOp })
+          : async () => [],
+    }
+  ) as unknown as ReturnType<typeof drizzle<typeof schema>>;
+}
+
+export let isDatabaseConfigured = readActiveConfigFromEnv().configured;
+
+export const createPool = () => {
+  const { configured, poolConfig } = readActiveConfigFromEnv();
+  if (!configured || !poolConfig) {
+    return null;
+  }
+  if (!global._postgresPool) {
+    global._postgresPool = new Pool(poolConfig);
+    global._postgresPool.on('error', (err) => {
+      console.error('Unexpected error on idle SQL pool client:', err);
+    });
+  }
+  return global._postgresPool;
+};
+
+let dbInstance: ReturnType<typeof drizzle<typeof schema>> = createNoOpDb();
+try {
+  const pool = createPool();
+  if (pool) {
+    dbInstance = drizzle(pool, { schema });
+  } else {
+    console.warn(
+      '[AI Studio] PostgreSQL env vars not configured — using in-memory fallback store.'
+    );
+  }
+} catch {
+  console.warn(
+    '[AI Studio] Database not connected — using in-memory fallback store.'
+  );
+}
+
+export let db = dbInstance;
+
+export async function reconfigureDatabasePool(): Promise<boolean> {
+  const oldPool = global._postgresPool;
+  global._postgresPool = undefined;
+  if (oldPool) {
+    try {
+      await oldPool.end();
+    } catch {
+      // ignore close errors on replaced pool
+    }
+  }
+  const { configured } = readActiveConfigFromEnv();
+  isDatabaseConfigured = configured;
+  if (configured) {
+    const newPool = createPool();
+    if (newPool) {
+      db = drizzle(newPool, { schema });
+      return true;
+    }
+  }
+  db = createNoOpDb();
+  return false;
+}
+
+export function buildPoolFromInput(input: DbConnectionInput): Pool {
+  const port = Number(input.port || 5432);
+  const useSsl = resolveShouldUseSsl(input.host, input.sslMode || 'auto');
+  return new Pool({
+    host: input.host.trim(),
+    port: Number.isFinite(port) && port > 0 && port <= 65535 ? port : 5432,
+    user: input.user.trim(),
+    password: input.password,
+    database: input.database.trim(),
+    ssl: useSsl ? { rejectUnauthorized: false } : undefined,
+    max: 2,
+    connectionTimeoutMillis: 10000,
+    idleTimeoutMillis: 5000,
+  });
+}
+
+async function readTableStats(pool: Pool): Promise<DbTableStat[]> {
+  const rlsRes = await pool.query<{ tablename: string; rowsecurity: boolean }>(
+    `SELECT tablename, rowsecurity FROM pg_tables WHERE schemaname = 'public'`
+  );
+  const rlsMap = new Map<string, boolean>();
+  for (const row of rlsRes.rows) {
+    rlsMap.set(row.tablename, Boolean(row.rowsecurity));
+  }
+
+  const stats: DbTableStat[] = [];
+  for (const name of MANAGED_TABLES) {
+    if (!rlsMap.has(name)) continue;
+    try {
+      const countRes = await pool.query<{ c: string }>(
+        `SELECT COUNT(*)::text AS c FROM "public"."${name}"`
+      );
+      stats.push({
+        name,
+        rowCount: Number(countRes.rows[0]?.c || 0),
+        rlsEnabled: Boolean(rlsMap.get(name)),
+      });
+    } catch {
+      stats.push({
+        name,
+        rowCount: 0,
+        rlsEnabled: Boolean(rlsMap.get(name)),
+      });
+    }
+  }
+  return stats;
+}
+
+export async function probeDatabasePool(pool: Pool): Promise<DbProbeResult> {
+  const started = Date.now();
+  try {
+    const info = await pool.query<{ db: string; usr: string; ver: string }>(
+      `SELECT current_database() AS db, current_user AS usr, version() AS ver`
+    );
+    const tables = await readTableStats(pool);
+    const row = info.rows[0];
+    return {
+      ok: true,
+      latencyMs: Date.now() - started,
+      database: row?.db || '',
+      user: row?.usr || '',
+      version: (row?.ver || '').split(' ').slice(0, 2).join(' '),
+      tableCount: tables.length,
+      tables,
+    };
+  } catch (error) {
+    const msg =
+      error instanceof Error ? error.message : 'Bazaga ulanib bo‘lmadi.';
+    return {
+      ok: false,
+      latencyMs: Date.now() - started,
+      message: msg,
+    };
+  }
+}
+
+export async function testDatabaseConnection(
+  input: DbConnectionInput
+): Promise<DbProbeResult> {
+  const tempPool = buildPoolFromInput(input);
+  try {
+    return await probeDatabasePool(tempPool);
+  } finally {
+    try {
+      await tempPool.end();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function ensureDatabaseSchemaOnPool(pool: Pool): Promise<void> {
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS "public"."users" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "uid" text NOT NULL UNIQUE,
+      "email" text NOT NULL,
+      "display_name" text DEFAULT '' NOT NULL,
+      "photo_url" text DEFAULT '' NOT NULL,
+      "created_at" timestamp DEFAULT now() NOT NULL,
+      "updated_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS "public"."agent_settings" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL UNIQUE REFERENCES "public"."users"("id") ON DELETE cascade,
+      "ai_provider_mode" text DEFAULT 'auto' NOT NULL,
+      "omni_route_url" text DEFAULT '' NOT NULL,
+      "omni_route_model" text DEFAULT 'smart-coder' NOT NULL,
+      "omni_route_api_key_enc" text DEFAULT '' NOT NULL,
+      "omni_route_api_key_mask" text DEFAULT '' NOT NULL,
+      "gemini_model" text DEFAULT 'gemini-helium' NOT NULL,
+      "telegram_api_id_enc" text DEFAULT '' NOT NULL,
+      "telegram_api_hash_enc" text DEFAULT '' NOT NULL,
+      "telegram_session_enc" text DEFAULT '' NOT NULL,
+      "telegram_phone_masked" text DEFAULT '' NOT NULL,
+      "telegram_account_name" text DEFAULT '' NOT NULL,
+      "telegram_username" text DEFAULT '' NOT NULL,
+      "telegram_connected" boolean DEFAULT false NOT NULL,
+      "pexels_api_key_enc" text DEFAULT '' NOT NULL,
+      "pexels_api_key_mask" text DEFAULT '' NOT NULL,
+      "updated_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS "public"."gemini_api_keys" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "label" text DEFAULT '' NOT NULL,
+      "api_key_enc" text NOT NULL,
+      "key_mask" text DEFAULT '' NOT NULL,
+      "enabled" boolean DEFAULT true NOT NULL,
+      "status" text DEFAULT 'active' NOT NULL,
+      "cooldown_until" timestamp,
+      "last_error" text DEFAULT '' NOT NULL,
+      "success_count" integer DEFAULT 0 NOT NULL,
+      "error_count" integer DEFAULT 0 NOT NULL,
+      "last_used_at" timestamp,
+      "sort_order" integer DEFAULT 0 NOT NULL,
+      "created_at" timestamp DEFAULT now() NOT NULL,
+      "updated_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS "public"."dashboard_configs" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL UNIQUE REFERENCES "public"."users"("id") ON DELETE cascade,
+      "running" boolean DEFAULT true NOT NULL,
+      "status_json" jsonb NOT NULL,
+      "profile_json" jsonb NOT NULL,
+      "ai_json" jsonb NOT NULL,
+      "reactions_meta_json" jsonb NOT NULL,
+      "groups_meta_json" jsonb NOT NULL,
+      "media_json" jsonb NOT NULL,
+      "ui_prefs_json" jsonb DEFAULT '{"sidebarCollapsed":false}'::jsonb NOT NULL,
+      "updated_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `ALTER TABLE "public"."dashboard_configs" ADD COLUMN IF NOT EXISTS "ui_prefs_json" jsonb DEFAULT '{"sidebarCollapsed":false}'::jsonb NOT NULL`,
+    `CREATE TABLE IF NOT EXISTS "public"."reaction_rules" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "external_id" text NOT NULL,
+      "enabled" boolean DEFAULT true NOT NULL,
+      "trigger_text" text DEFAULT '' NOT NULL,
+      "response_type" text DEFAULT 'both' NOT NULL,
+      "emoji" text DEFAULT '' NOT NULL,
+      "reply_text" text DEFAULT '' NOT NULL,
+      "delay_seconds" double precision DEFAULT 1.5 NOT NULL,
+      "match_mode" text DEFAULT 'contains' NOT NULL,
+      "sort_order" integer DEFAULT 0 NOT NULL,
+      "updated_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "reaction_rules_user_ext_idx" ON "public"."reaction_rules" ("user_id", "external_id")`,
+    `CREATE TABLE IF NOT EXISTS "public"."telegram_groups" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "external_id" text NOT NULL,
+      "title" text DEFAULT '' NOT NULL,
+      "username" text DEFAULT '' NOT NULL,
+      "enabled" boolean DEFAULT true NOT NULL,
+      "mention_rule_override" text DEFAULT 'default' NOT NULL,
+      "member_count" integer DEFAULT 0 NOT NULL,
+      "messages_handled" integer DEFAULT 0 NOT NULL,
+      "last_message_at" text DEFAULT '—' NOT NULL,
+      "sort_order" integer DEFAULT 0 NOT NULL,
+      "updated_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "telegram_groups_user_ext_idx" ON "public"."telegram_groups" ("user_id", "external_id")`,
+    `CREATE TABLE IF NOT EXISTS "public"."conversations" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "external_id" text NOT NULL,
+      "chat_title" text DEFAULT '' NOT NULL,
+      "chat_type" text DEFAULT 'private' NOT NULL,
+      "username" text DEFAULT '' NOT NULL,
+      "message_count" integer DEFAULT 0 NOT NULL,
+      "last_active" text DEFAULT '' NOT NULL,
+      "summary" text DEFAULT '' NOT NULL,
+      "messages_json" jsonb NOT NULL,
+      "sort_order" integer DEFAULT 0 NOT NULL,
+      "updated_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "conversations_user_ext_idx" ON "public"."conversations" ("user_id", "external_id")`,
+    `CREATE TABLE IF NOT EXISTS "public"."reaction_memory" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "external_id" text NOT NULL,
+      "chat_title" text DEFAULT '' NOT NULL,
+      "sender_name" text DEFAULT '' NOT NULL,
+      "trigger_message" text DEFAULT '' NOT NULL,
+      "reaction_applied" text DEFAULT '' NOT NULL,
+      "reply_sent" text,
+      "delay_used_sec" double precision DEFAULT 0 NOT NULL,
+      "timestamp_label" text DEFAULT '' NOT NULL,
+      "created_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "reaction_memory_user_ext_idx" ON "public"."reaction_memory" ("user_id", "external_id")`,
+    `CREATE TABLE IF NOT EXISTS "public"."app_logs" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "external_id" text NOT NULL,
+      "timestamp_label" text DEFAULT '' NOT NULL,
+      "level" text DEFAULT 'INFO' NOT NULL,
+      "module" text DEFAULT 'system' NOT NULL,
+      "message" text DEFAULT '' NOT NULL,
+      "created_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "app_logs_user_ext_idx" ON "public"."app_logs" ("user_id", "external_id")`,
+    `CREATE TABLE IF NOT EXISTS "public"."agent_chat_messages" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "external_id" text NOT NULL,
+      "role" text NOT NULL,
+      "text" text DEFAULT '' NOT NULL,
+      "timestamp_label" text DEFAULT '' NOT NULL,
+      "agent_id" text,
+      "provider" text,
+      "model" text,
+      "key_label" text,
+      "latency_ms" integer,
+      "skipped_attempts_json" jsonb,
+      "is_error" boolean DEFAULT false NOT NULL,
+      "created_at" timestamp DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "agent_chat_messages_user_ext_idx" ON "public"."agent_chat_messages" ("user_id", "external_id")`,
+  ];
+
+  for (const sql of statements) {
+    await pool.query(sql);
+  }
+  for (const t of MANAGED_TABLES) {
+    await pool.query(`ALTER TABLE "public"."${t}" ENABLE ROW LEVEL SECURITY`);
+  }
+}
+
+
