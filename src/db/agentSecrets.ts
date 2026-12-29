@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { getServerConfig } from '../../const.js';
 import { db, isDatabaseConfigured } from './index.ts';
 import {
   getMemoryStore,
@@ -66,13 +67,14 @@ export async function ensureAgentSettingsRow(userId: number) {
   if (!isDatabaseConfigured) {
     return memEnsureSettings(userId);
   }
+  const omni = getServerConfig().omniRoute;
   await db
     .insert(agentSettings)
     .values({
       userId,
       aiProviderMode: 'auto',
-      omniRouteUrl: (process.env.OMNIROUTE_URL || '').trim(),
-      omniRouteModel: normalizeOmniRouteModel(process.env.OMNIROUTE_MODEL),
+      omniRouteUrl: omni.url,
+      omniRouteModel: normalizeOmniRouteModel(omni.model),
       geminiModel: 'gemini-helium',
       updatedAt: new Date(),
     })
@@ -91,7 +93,8 @@ export async function getDecryptedSecretsForUser(
   uid: string
 ): Promise<DecryptedAgentSecrets> {
   const s = await ensureAgentSettingsRow(userId);
-  const rawApiId = decryptSecret(s.telegramApiIdEnc) || (process.env.TELEGRAM_API_ID || '').trim();
+  const cfg = getServerConfig();
+  const rawApiId = decryptSecret(s.telegramApiIdEnc) || cfg.keys.telegramApiId;
   const parsedApiId = /^\d+$/.test(rawApiId) ? Number(rawApiId) : null;
 
   const mode: AiProviderMode =
@@ -103,24 +106,18 @@ export async function getDecryptedSecretsForUser(
     userId,
     uid,
     aiProviderMode: mode,
-    omniRouteUrl: (s.omniRouteUrl || (process.env.OMNIROUTE_URL || '')).trim(),
-    omniRouteModel: normalizeOmniRouteModel(
-      s.omniRouteModel || process.env.OMNIROUTE_MODEL
-    ),
-    omniRouteApiKey:
-      decryptSecret(s.omniRouteApiKeyEnc) || (process.env.OMNIROUTE_API_KEY || '').trim(),
+    omniRouteUrl: (s.omniRouteUrl || cfg.omniRoute.url).trim(),
+    omniRouteModel: normalizeOmniRouteModel(s.omniRouteModel || cfg.omniRoute.model),
+    omniRouteApiKey: decryptSecret(s.omniRouteApiKeyEnc) || cfg.keys.omniRouteApiKey,
     geminiModel: (s.geminiModel || 'gemini-helium').trim(),
     telegramApiId: parsedApiId,
-    telegramApiHash:
-      decryptSecret(s.telegramApiHashEnc) || (process.env.TELEGRAM_API_HASH || '').trim(),
-    telegramSession:
-      decryptSecret(s.telegramSessionEnc) || (process.env.TELEGRAM_SESSION || '').trim(),
+    telegramApiHash: decryptSecret(s.telegramApiHashEnc) || cfg.keys.telegramApiHash,
+    telegramSession: decryptSecret(s.telegramSessionEnc) || cfg.keys.telegramSession,
     telegramPhoneMasked: s.telegramPhoneMasked || '',
     telegramAccountName: s.telegramAccountName || '',
     telegramUsername: s.telegramUsername || '',
     telegramConnected: Boolean(s.telegramConnected),
-    pexelsApiKey:
-      decryptSecret(s.pexelsApiKeyEnc) || (process.env.PEXELS_API_KEY || '').trim(),
+    pexelsApiKey: decryptSecret(s.pexelsApiKeyEnc) || cfg.keys.pexelsApiKey,
   };
 }
 
@@ -602,16 +599,12 @@ export async function buildEnhancedPublicConfig(
   const keys = await listGeminiKeysPublic(userId);
   const activeCount = keys.filter((k) => k.enabled && k.status === 'active').length;
 
-  const hasApiId =
-    Boolean(s.telegramApiIdEnc) || Boolean((process.env.TELEGRAM_API_ID || '').trim());
-  const hasApiHash =
-    Boolean(s.telegramApiHashEnc) || Boolean((process.env.TELEGRAM_API_HASH || '').trim());
-  const hasSession =
-    Boolean(s.telegramSessionEnc) || Boolean((process.env.TELEGRAM_SESSION || '').trim());
-  const hasOmniKey =
-    Boolean(s.omniRouteApiKeyEnc) || Boolean((process.env.OMNIROUTE_API_KEY || '').trim());
-  const hasPexelsKey =
-    Boolean(s.pexelsApiKeyEnc) || Boolean((process.env.PEXELS_API_KEY || '').trim());
+  const cfg = getServerConfig();
+  const hasApiId = Boolean(s.telegramApiIdEnc) || Boolean(cfg.keys.telegramApiId);
+  const hasApiHash = Boolean(s.telegramApiHashEnc) || Boolean(cfg.keys.telegramApiHash);
+  const hasSession = Boolean(s.telegramSessionEnc) || Boolean(cfg.keys.telegramSession);
+  const hasOmniKey = Boolean(s.omniRouteApiKeyEnc) || Boolean(cfg.keys.omniRouteApiKey);
+  const hasPexelsKey = Boolean(s.pexelsApiKeyEnc) || Boolean(cfg.keys.pexelsApiKey);
 
   const aiProviderMode: AiProviderMode =
     s.aiProviderMode === 'omniroute' || s.aiProviderMode === 'gemini_pool'
@@ -620,10 +613,8 @@ export async function buildEnhancedPublicConfig(
 
   return {
     aiProviderMode,
-    omniRouteUrl: s.omniRouteUrl || (process.env.OMNIROUTE_URL || '').trim(),
-    omniRouteModel: normalizeOmniRouteModel(
-      s.omniRouteModel || process.env.OMNIROUTE_MODEL
-    ),
+    omniRouteUrl: s.omniRouteUrl || cfg.omniRoute.url,
+    omniRouteModel: normalizeOmniRouteModel(s.omniRouteModel || cfg.omniRoute.model),
     omniRouteApiKeyMask: s.omniRouteApiKeyMask || (hasOmniKey ? 'env••••' : ''),
     geminiModel: s.geminiModel || 'gemini-helium',
     geminiKeysCount: keys.length,

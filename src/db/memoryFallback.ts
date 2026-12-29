@@ -1,3 +1,4 @@
+import { getServerConfig } from '../../const.js';
 import { INITIAL_STATE } from '../data/defaults.ts';
 import type {
   AgentChatMessage,
@@ -131,11 +132,10 @@ export function memEnsureState(userId: number): DashboardState {
   const store = getMemoryStore();
   let state = store.statesByUserId.get(userId);
   if (!state) {
+    const omni = getServerConfig().omniRoute;
     state = cloneInitialState();
-    state.ai.omniRouteUrl = (process.env.OMNIROUTE_URL || '').trim();
-    state.ai.modelName = (
-      process.env.OMNIROUTE_MODEL || state.ai.modelName
-    ).trim();
+    state.ai.omniRouteUrl = omni.url;
+    state.ai.modelName = omni.model || state.ai.modelName;
     store.statesByUserId.set(userId, state);
   }
   return state;
@@ -145,14 +145,13 @@ export function memEnsureSettings(userId: number): MemAgentSettings {
   const store = getMemoryStore();
   let row = store.settingsByUserId.get(userId);
   if (!row) {
+    const omni = getServerConfig().omniRoute;
     row = {
       id: store.nextSettingsId++,
       userId,
       aiProviderMode: 'auto',
-      omniRouteUrl: (process.env.OMNIROUTE_URL || '').trim(),
-      omniRouteModel: (
-        process.env.OMNIROUTE_MODEL || 'smart-coder'
-      ).trim(),
+      omniRouteUrl: omni.url,
+      omniRouteModel: omni.model,
       omniRouteApiKeyEnc: '',
       omniRouteApiKeyMask: '',
       geminiModel: 'gemini-helium',

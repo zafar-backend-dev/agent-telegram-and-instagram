@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { getServerConfig } from '../../const.js';
 import {
   appendAgentLog,
   getDecryptedSecretsForUser,
@@ -345,7 +346,7 @@ export async function generateAiReplyWithFailover(options: {
 
   // If user has no saved Gemini keys, fall back to server process.env.GEMINI_API_KEY only if present
   if (candidates.length === 0) {
-    const envKey = (process.env.GEMINI_API_KEY || '').trim();
+    const envKey = getServerConfig().keys.geminiApiKey;
     if (!envKey) {
       return {
         ok: false,

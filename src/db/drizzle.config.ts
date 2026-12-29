@@ -1,15 +1,17 @@
 import { defineConfig } from 'drizzle-kit';
 import * as dotenv from 'dotenv';
+import { getServerConfig } from '../../const.js';
 
 dotenv.config();
 
-const databaseUrl = (process.env['DATABASE_URL'] || '').trim();
-const sqlHost = (process.env['SQL_HOST'] || '').trim();
-const sqlDbName = (process.env['SQL_DB_NAME'] || '').trim();
-const sqlPort = Number(process.env['SQL_PORT'] || 5432);
-const user = (process.env['SQL_ADMIN_USER'] || process.env['SQL_USER'] || '').trim();
-const password = process.env['SQL_ADMIN_PASSWORD'] || process.env['SQL_PASSWORD'] || '';
-const rawSsl = (process.env['SQL_SSL'] || '').trim().toLowerCase();
+const cfg = getServerConfig().db;
+const databaseUrl = cfg.databaseUrl;
+const sqlHost = cfg.host;
+const sqlDbName = cfg.database;
+const sqlPort = cfg.port;
+const user = (cfg.adminUser || cfg.user || '').trim();
+const password = cfg.adminPassword || cfg.password || '';
+const rawSsl = cfg.ssl.toLowerCase();
 const sslTarget = `${databaseUrl} ${sqlHost}`.toLowerCase();
 const useSsl =
   rawSsl === 'false' || rawSsl === '0' || rawSsl === 'disable'

@@ -1,3 +1,8 @@
+import {
+  API_BASE_PATH,
+  OMNIROUTE_DEFAULTS,
+  resolveApiUrl as buildApiUrl,
+} from '../../const.js';
 import type {
   AuthUser,
   ConfigUpdatePayload,
@@ -8,15 +13,11 @@ import type {
 import { INITIAL_STATE } from '../data/defaults';
 import { auth } from '../lib/firebase';
 
-const API_BASE = (
-  ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_URL) || ''
-).replace(/\/+$/, '');
+const RAW_API_BASE =
+  ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_URL) || '';
 
-function resolveApiUrl(input: string): string {
-  if (API_BASE && input.startsWith('/api')) {
-    return `${API_BASE}${input}`;
-  }
-  return input;
+export function resolveApiUrl(input: string): string {
+  return buildApiUrl(input || API_BASE_PATH, RAW_API_BASE);
 }
 
 async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
@@ -139,7 +140,7 @@ export async function fetchCurrentUser(): Promise<{
 export const EMPTY_SERVER_CONFIG: PublicServerConfig = {
   aiProviderMode: 'auto',
   omniRouteUrl: '',
-  omniRouteModel: 'smart-coder',
+  omniRouteModel: OMNIROUTE_DEFAULTS.model,
   omniRouteApiKeyMask: '',
   geminiModel: 'gemini-helium',
   geminiKeysCount: 0,

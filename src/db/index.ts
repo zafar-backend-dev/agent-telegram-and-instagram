@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool, type PoolConfig } from 'pg';
+import { getServerConfig } from '../../const.js';
 import * as schema from './schema.ts';
 
 declare global {
@@ -89,16 +90,19 @@ function readActiveConfigFromEnv(): {
   configured: boolean;
   poolConfig: PoolConfig | null;
 } {
-  const rawDatabaseUrl = (process.env['DATABASE_URL'] || '').trim();
-  const rawSqlHost = (process.env['SQL_HOST'] || '').trim();
-  const rawSqlDbName = (process.env['SQL_DB_NAME'] || '').trim();
-  const rawSqlUser = (process.env['SQL_USER'] || '').trim();
-  const rawSqlPassword = process.env['SQL_PASSWORD'] || '';
-  const rawSqlPort = Number(process.env['SQL_PORT'] || 5432);
-  const rawSqlSsl = (process.env['SQL_SSL'] || '').trim().toLowerCase();
+  const cfg = getServerConfig().db;
+  const rawDatabaseUrl = cfg.databaseUrl;
+  const rawSqlHost = cfg.host;
+  const rawSqlDbName = cfg.database;
+  const rawSqlUser = cfg.user;
+  const rawSqlPassword = cfg.password;
+  const rawSqlPort = cfg.port;
+  const rawSqlSsl = cfg.ssl.toLowerCase();
 
+  // Require either DATABASE_URL or a real password from process.env so preview
+  // environments without secrets continue to use the in-memory fallback cleanly.
   const configured = Boolean(
-    rawDatabaseUrl || (rawSqlHost && rawSqlDbName && rawSqlUser)
+    rawDatabaseUrl || (rawSqlHost && rawSqlDbName && rawSqlUser && rawSqlPassword)
   );
   if (!configured) {
     return { configured: false, poolConfig: null };

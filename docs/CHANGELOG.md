@@ -6,6 +6,8 @@ Loyihani Supabase PostgreSQL (Session Pooler) bilan barqaror integratsiya qilish
 
 ## Yaratilgan fayllar
 
+- `const.js` — Barcha umumiy konfiguratsiya qiymatlari (Supabase ref/URL/publishable key, Session Pooler defaultlari, production domenlar, `API_BASE_PATH = '/api'`, OmniRoute defaultlari), `resolveApiUrl`/`normalizeApiBaseOrigin`/`sanitizeApiRequestPath` URL normalizatsiya yordamchilari va server uchun `getServerConfig()` (parol va maxfiy kalitlar faqat `process.env` dan o‘qiladi).
+- `const.d.ts` — `const.js` uchun TypeScript tip deklaratsiyalari.
 - `src/db/init.ts` — PostgreSQL ulanishini tekshirish (`db:check`) hamda barcha 10 ta jadval, unique index va RLS qoidalarini idempotent yaratish (`db:init`) uchun xavfsiz CLI skript (parol yoki URI ni konsolga chiqarmaydi).
 - `docs/DATABASE_SETUP.md` — Supabase Session Pooler (IPv4) ulanish qo‘llanmasi, pooler vs direct farqlari, SSL sozlamalari, Drizzle/CLI buyruqlari va pgAdmin 4 ulanish qadamlari.
 - `docs/DEPLOYMENT.md` — Vercel va VPS deploy qo‘llanmasi, majburiy/ixtiyoriy Environment Variables ro‘yxati, `.env` shablon, deploydan keyingi checklist va xatolar yechimi.

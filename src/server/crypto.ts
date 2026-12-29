@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { getServerConfig } from '../../const.js';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
@@ -11,10 +12,11 @@ let cachedKeySource = '';
 let cachedDerivedKey: Buffer | null = null;
 
 function getEncryptionKey(): Buffer {
+  const cfg = getServerConfig();
   const source =
-    (process.env.SECRETS_ENCRYPTION_KEY || '').trim() ||
-    (process.env.SQL_ADMIN_PASSWORD || '').trim() ||
-    (process.env.SQL_PASSWORD || '').trim();
+    cfg.keys.secretsEncryptionKey ||
+    cfg.db.adminPassword ||
+    cfg.db.password;
 
   if (!source) {
     return EPHEMERAL_FALLBACK;

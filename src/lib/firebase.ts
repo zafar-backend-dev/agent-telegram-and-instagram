@@ -5,6 +5,7 @@ import {
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
+import { resolveApiUrl } from '../../const.js';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
@@ -13,6 +14,9 @@ export const googleAuthProvider = new GoogleAuthProvider();
 
 export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
 export const logOut = () => signOut(auth);
+
+const RAW_API_BASE =
+  ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_URL) || '';
 
 export async function authFetch(
   input: string,
@@ -29,5 +33,9 @@ export async function authFetch(
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(input, { ...init, headers });
+  const targetUrl =
+    input.startsWith('/api') || /^https?:\/\//i.test(input)
+      ? resolveApiUrl(input, RAW_API_BASE)
+      : input;
+  return fetch(targetUrl, { ...init, headers });
 }

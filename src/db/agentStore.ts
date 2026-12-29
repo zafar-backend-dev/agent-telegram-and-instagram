@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { getServerConfig } from '../../const.js';
 import { db, isDatabaseConfigured } from './index.ts';
 import {
   memEnsureSettings,
@@ -146,12 +147,13 @@ async function ensureUserSeeded(userId: number): Promise<void> {
 
     if (inserted.length === 0) return;
 
+    const omni = getServerConfig().omniRoute;
     await tx
       .insert(agentSettings)
       .values({
         userId,
-        omniRouteUrl: (process.env.OMNIROUTE_URL || '').trim(),
-        omniRouteModel: (process.env.OMNIROUTE_MODEL || init.ai.modelName).trim(),
+        omniRouteUrl: omni.url,
+        omniRouteModel: omni.model || init.ai.modelName,
         updatedAt: new Date(),
       })
       .onConflictDoNothing({ target: agentSettings.userId });

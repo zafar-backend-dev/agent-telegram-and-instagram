@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import { getServerConfig, sanitizeApiRequestPath } from '../../const.js';
 import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import {
   appendAgentChatMessageForUser,
@@ -101,11 +102,18 @@ function sendDbError(res: Response, error: unknown): void {
 export function createApiApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
+  // Normalize accidental duplicate `/api/*/api/...` or `/api/api/...` prefixes
+  app.use((req: Request, _res: Response, next) => {
+    if (req.url && /^\/api(?:\/\*+|\/api)(?:\/|$|\?)/i.test(req.url)) {
+      req.url = sanitizeApiRequestPath(req.url);
+    }
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
   app.use((req: Request, res: Response, next) => {
     const origin = req.headers.origin;
     if (typeof origin === 'string' && origin.startsWith('https://')) {
-      const allowed = (process.env.CORS_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean);
+      const allowed = getServerConfig().app.corsOrigins;
       if (allowed.includes(origin)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
@@ -1156,11 +1164,12 @@ export function createApiApp(): express.Express {
     }
 
     if (!password && host) {
-      if (host === (process.env['SQL_HOST'] || '').trim()) {
-        password = process.env['SQL_PASSWORD'] || '';
-      } else if ((process.env['DATABASE_URL'] || '').trim()) {
+      const dbCfg = getServerConfig().db;
+      if (host === dbCfg.host) {
+        password = dbCfg.password;
+      } else if (dbCfg.databaseUrl) {
         try {
-          const envUrl = new URL((process.env['DATABASE_URL'] || '').trim());
+          const envUrl = new URL(dbCfg.databaseUrl);
           if (host === envUrl.hostname && envUrl.password) {
             password = decodeURIComponent(envUrl.password);
           }
@@ -1199,28 +1208,29 @@ export function createApiApp(): express.Express {
   }
 
   async function buildDatabaseConfigPublic() {
-    let host = (process.env['SQL_HOST'] || '').trim();
-    let port = Number(process.env['SQL_PORT'] || 5432);
-    let dbName = (process.env['SQL_DB_NAME'] || '').trim();
-    let user = (process.env['SQL_USER'] || '').trim();
-    let hasPassword = Boolean(process.env['SQL_PASSWORD']);
-    const rawDatabaseUrl = (process.env['DATABASE_URL'] || '').trim();
+    const serverCfg = getServerConfig();
+    let host = serverCfg.db.host;
+    let port = serverCfg.db.port;
+    let dbName = serverCfg.db.database;
+    let user = serverCfg.db.user;
+    let hasPassword = Boolean(serverCfg.db.password);
+    const rawDatabaseUrl = serverCfg.db.databaseUrl;
     if (rawDatabaseUrl) {
       try {
         const parsed = new URL(rawDatabaseUrl);
-        if (!host) host = parsed.hostname;
+        if (!process.env['SQL_HOST'] && parsed.hostname) host = parsed.hostname;
         if (!process.env['SQL_PORT'] && parsed.port) port = Number(parsed.port);
-        if (!dbName && parsed.pathname.length > 1) {
+        if (!process.env['SQL_DB_NAME'] && parsed.pathname.length > 1) {
           dbName = decodeURIComponent(parsed.pathname.slice(1));
         }
-        if (!user && parsed.username) user = decodeURIComponent(parsed.username);
+        if (!process.env['SQL_USER'] && parsed.username) user = decodeURIComponent(parsed.username);
         if (!hasPassword && parsed.password) hasPassword = true;
       } catch {
         // ignore unparseable URL when extracting display metadata
       }
     }
     const sslMode = readPublicSslMode();
-    const supabaseUrl = (process.env['SUPABASE_URL'] || '').trim();
+    const supabaseUrl = serverCfg.supabase.url;
 
     if (!isDatabaseConfigured) {
       return {
