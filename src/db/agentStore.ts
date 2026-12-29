@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, lt, sql } from 'drizzle-orm';
 import { getServerConfig } from '../../const.js';
 import { db, isDatabaseConfigured } from './index.ts';
 import {
@@ -23,6 +23,7 @@ import {
 import { INITIAL_STATE } from '../data/defaults.ts';
 import type {
   AgentChatMessage,
+  AgentChatMessagesPage,
   AgentPersonaId,
   AgentSkippedAttempt,
   AISettings,
@@ -309,7 +310,20 @@ export async function getDashboardStateForUser(
           .where(eq(telegramGroups.userId, userId))
           .orderBy(asc(telegramGroups.sortOrder), asc(telegramGroups.id)),
         db
-          .select()
+          .select({
+            id: conversations.id,
+            userId: conversations.userId,
+            externalId: conversations.externalId,
+            chatTitle: conversations.chatTitle,
+            chatType: conversations.chatType,
+            username: conversations.username,
+            messageCount: conversations.messageCount,
+            lastActive: conversations.lastActive,
+            summary: conversations.summary,
+            messagesJson: conversations.messagesJson,
+            sortOrder: conversations.sortOrder,
+            updatedAt: conversations.updatedAt,
+          })
           .from(conversations)
           .where(eq(conversations.userId, userId))
           .orderBy(asc(conversations.sortOrder), asc(conversations.id)),
@@ -420,7 +434,9 @@ export async function getDashboardStateForUser(
         ? (cfg.mediaJson as unknown as MediaCapability[])
         : INITIAL_STATE.media;
 
-    const convs: ConversationRecord[] = convRows.map((c) => ({
+    const convs: ConversationRecord[] = convRows
+      .filter((c) => !c.externalId.startsWith('vo:'))
+      .map((c) => ({
       id: c.externalId,
       chatTitle: c.chatTitle,
       chatType:
@@ -1198,7 +1214,20 @@ export async function getFullReportForUser(uid: string): Promise<FullReportData>
           .where(eq(dashboardConfigs.userId, userId))
           .limit(1),
         db
-          .select()
+          .select({
+            id: conversations.id,
+            userId: conversations.userId,
+            externalId: conversations.externalId,
+            chatTitle: conversations.chatTitle,
+            chatType: conversations.chatType,
+            username: conversations.username,
+            messageCount: conversations.messageCount,
+            lastActive: conversations.lastActive,
+            summary: conversations.summary,
+            messagesJson: conversations.messagesJson,
+            sortOrder: conversations.sortOrder,
+            updatedAt: conversations.updatedAt,
+          })
           .from(conversations)
           .where(eq(conversations.userId, userId))
           .orderBy(desc(conversations.updatedAt)),
@@ -1242,7 +1271,9 @@ export async function getFullReportForUser(uid: string): Promise<FullReportData>
     let totalMessages = 0;
     let storedMessages = 0;
 
-    const chatRows: FullReportChatRow[] = convRows.map((c) => {
+    const chatRows: FullReportChatRow[] = convRows
+      .filter((c) => !c.externalId.startsWith('vo:'))
+      .map((c) => {
       const chatType: 'private' | 'group' | 'channel' =
         c.chatType === 'group' ? 'group' : c.chatType === 'channel' ? 'channel' : 'private';
       if (chatType === 'private') privateChats += 1;
@@ -1425,29 +1456,60 @@ export async function saveUiPrefsForUser(
   }
 }
 
-export async function listAgentChatMessagesForUser(
+export async function listAgentChatMessagesPageForUser(
   userId: number,
-  maxItems = 300,
-  agentId?: AgentPersonaId
-): Promise<AgentChatMessage[]> {
+  options: {
+    limit?: number;
+    agentId?: AgentPersonaId;
+    beforeId?: number | null;
+  } = {}
+): Promise<AgentChatMessagesPage> {
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(options.limit) || 40)));
+  const agentId = options.agentId;
+  const beforeId =
+    typeof options.beforeId === 'number' && Number.isFinite(options.beforeId) && options.beforeId > 0
+      ? Math.floor(options.beforeId)
+      : null;
+
   if (!isDatabaseConfigured) {
-    const all = memGetAgentChatMessages(userId);
+    const all = memGetAgentChatMessages(userId).map((m, idx) => ({
+      ...m,
+      cursorId: typeof m.cursorId === 'number' ? m.cursorId : idx + 1,
+    }));
     const filtered = agentId ? all.filter((m) => m.agentId === agentId) : all;
-    return filtered.slice(-maxItems);
+    const beforeFiltered = beforeId !== null ? filtered.filter((m) => (m.cursorId ?? 0) < beforeId) : filtered;
+    const hasMore = beforeFiltered.length > safeLimit;
+    const page = beforeFiltered.slice(-safeLimit);
+    return {
+      messages: page,
+      hasMore,
+      nextCursor: hasMore && page.length > 0 ? (page[0].cursorId ?? null) : null,
+    };
   }
+
   try {
-    const whereClause = agentId
-      ? and(eq(agentChatMessages.userId, userId), eq(agentChatMessages.agentId, agentId))
-      : eq(agentChatMessages.userId, userId);
+    const conditions = [eq(agentChatMessages.userId, userId)];
+    if (agentId) {
+      conditions.push(eq(agentChatMessages.agentId, agentId));
+    }
+    if (beforeId !== null) {
+      conditions.push(lt(agentChatMessages.id, beforeId));
+    }
+    const whereClause = conditions.length === 1 ? conditions[0] : and(...conditions);
+
     const rowsDesc = await db
       .select()
       .from(agentChatMessages)
       .where(whereClause)
       .orderBy(desc(agentChatMessages.id))
-      .limit(Math.max(1, Math.min(500, maxItems)));
-    const rows = rowsDesc.reverse();
-    return rows.map((r) => ({
+      .limit(safeLimit + 1);
+
+    const hasMore = rowsDesc.length > safeLimit;
+    const slicedDesc = hasMore ? rowsDesc.slice(0, safeLimit) : rowsDesc;
+    const rows = slicedDesc.reverse();
+    const messages: AgentChatMessage[] = rows.map((r) => ({
       id: r.externalId,
+      cursorId: r.id,
       role: r.role === 'assistant' ? 'assistant' : 'user',
       text: r.text,
       timestamp: r.timestampLabel,
@@ -1470,9 +1532,24 @@ export async function listAgentChatMessagesForUser(
         : undefined,
       isError: Boolean(r.isError),
     }));
+
+    return {
+      messages,
+      hasMore,
+      nextCursor: hasMore && messages.length > 0 ? (messages[0].cursorId ?? null) : null,
+    };
   } catch (error) {
-    throw dbError('listAgentChatMessagesForUser', error);
+    throw dbError('listAgentChatMessagesPageForUser', error);
   }
+}
+
+export async function listAgentChatMessagesForUser(
+  userId: number,
+  maxItems = 40,
+  agentId?: AgentPersonaId
+): Promise<AgentChatMessage[]> {
+  const page = await listAgentChatMessagesPageForUser(userId, { limit: maxItems, agentId });
+  return page.messages;
 }
 
 export async function appendAgentChatMessageForUser(

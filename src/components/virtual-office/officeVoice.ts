@@ -196,7 +196,16 @@ function formatTtsError(
       timestamp: nowTimeStr(),
     };
   }
-  if (status === 401 || status === 403 || msgLower.includes('api kalit') || msgLower.includes('api_key_invalid')) {
+  if (status === 503 && (msgLower.includes('sozlanmagan') || msgLower.includes('o‘chirilgan'))) {
+    return {
+      status: 503,
+      code: 'busy',
+      title: 'TTS xizmati vaqtincha sozlanmagan (503)',
+      apiMessage: cleanMsg,
+      timestamp: nowTimeStr(),
+    };
+  }
+  if (status === 401 || status === 403 || (status !== 503 && (msgLower.includes('api kalit') || msgLower.includes('api_key_invalid')))) {
     return {
       status: status || 401,
       code: 'auth',

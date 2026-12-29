@@ -92,7 +92,7 @@ function createCurvedLeafGeometry(length = 0.34, width = 0.16): THREE.BufferGeom
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
-    const v = (y + length / 2) / length;
+    const v = Math.max(0, Math.min(1, (y + length / 2) / length));
     const taper = Math.sin(Math.pow(v, 0.72) * Math.PI);
     const nx = x * taper * 1.15;
     const archZ = -Math.sin(v * Math.PI * 0.88) * length * 0.24;

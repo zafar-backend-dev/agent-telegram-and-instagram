@@ -77,6 +77,7 @@ export interface OfficeTask {
 
 export interface OfficeChatMessage {
   id: string;
+  cursorId?: number;
   employeeId: string;
   role: 'user' | 'assistant';
   text: string;

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, lt, sql } from 'drizzle-orm';
 import { getServerConfig } from '../../const.js';
 import { db, isDatabaseConfigured } from './index.ts';
 import {
@@ -97,8 +97,9 @@ export async function getDecryptedSecretsForUser(
   const globalAi = await readGlobalAiSettings();
   const cfg = getServerConfig();
 
+  const globalAppId = globalAi.telegram.appId;
   const rawApiId = decryptSecret(s.telegramApiIdEnc) || cfg.keys.telegramApiId;
-  const parsedApiId = /^\d+$/.test(rawApiId) ? Number(rawApiId) : null;
+  const parsedApiId = globalAppId ?? (/^\d+$/.test(rawApiId) ? Number(rawApiId) : null);
 
   return {
     userId,
@@ -109,8 +110,11 @@ export async function getDecryptedSecretsForUser(
     omniRouteApiKey: globalAi.omniRouteApiKey,
     geminiModel: globalAi.geminiModel || 'gemini-helium',
     telegramApiId: parsedApiId,
-    telegramApiHash: decryptSecret(s.telegramApiHashEnc) || cfg.keys.telegramApiHash,
-    telegramSession: decryptSecret(s.telegramSessionEnc) || cfg.keys.telegramSession,
+    telegramApiHash:
+      globalAi.telegram.appHash ||
+      decryptSecret(s.telegramApiHashEnc) ||
+      cfg.keys.telegramApiHash,
+    telegramSession: decryptSecret(s.telegramSessionEnc) || globalAi.telegram.session || cfg.keys.telegramSession,
     telegramPhoneMasked: s.telegramPhoneMasked || '',
     telegramAccountName: s.telegramAccountName || '',
     telegramUsername: s.telegramUsername || '',
@@ -380,6 +384,43 @@ export async function listGeminiKeysDecrypted(userId: number): Promise<Decrypted
 
   const out: DecryptedGeminiKey[] = [];
   for (const r of rows) {
+    const apiKey = decryptSecret(r.apiKeyEnc);
+    if (!apiKey) continue;
+    out.push({
+      id: r.id,
+      label: r.label || `Kalit #${r.id}`,
+      apiKey,
+      keyMask: r.keyMask,
+      enabled: r.enabled,
+      status: r.status === 'cooldown' || r.status === 'invalid' ? r.status : 'active',
+      cooldownUntil: r.cooldownUntil,
+      lastError: r.lastError,
+      successCount: r.successCount,
+      errorCount: r.errorCount,
+      sortOrder: r.sortOrder,
+    });
+  }
+  return out;
+}
+
+/**
+ * Server-only helper that returns all enabled Gemini API keys stored in the
+ * `gemini_api_keys` table across the instance (e.g. uploaded by admin under
+ * another userId) so every user's LLM and TTS/STT calls share the rotating pool.
+ * Raw keys MUST never be returned to client responses.
+ */
+export async function listAllSharedGeminiKeysDecrypted(): Promise<DecryptedGeminiKey[]> {
+  if (!isDatabaseConfigured) {
+    return [];
+  }
+  const rows = await db
+    .select()
+    .from(geminiApiKeys)
+    .orderBy(asc(geminiApiKeys.sortOrder), asc(geminiApiKeys.id));
+
+  const out: DecryptedGeminiKey[] = [];
+  for (const r of rows) {
+    if (!r.enabled) continue;
     const apiKey = decryptSecret(r.apiKeyEnc);
     if (!apiKey) continue;
     out.push({
@@ -677,24 +718,65 @@ export async function saveTelegramEmojisForUser(
   return { emojis: cleaned, syncedAt };
 }
 
+function redactSensitiveText(input: string): string {
+  return String(input || '')
+    .replace(/AIza[A-Za-z0-9_-]{12,}/g, 'AIza••••[REDACTED]')
+    .replace(/v1:[A-Za-z0-9+/=_-]{4,}:[A-Za-z0-9+/=_-]{4,}:[A-Za-z0-9+/=_-]{4,}/g, 'v1:[CIPHERTEXT_REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+}
+
+let cachedFallbackLogUserId: number | null = null;
+let cachedFallbackLogUserAt = 0;
+
+async function resolveDiagnosticUserId(preferred?: number | null): Promise<number | null> {
+  if (typeof preferred === 'number' && Number.isFinite(preferred) && preferred > 0) {
+    return Math.floor(preferred);
+  }
+  if (!isDatabaseConfigured) {
+    const first = getMemoryStore().usersById.keys().next().value;
+    return typeof first === 'number' ? first : 1;
+  }
+  const now = Date.now();
+  if (cachedFallbackLogUserId && now - cachedFallbackLogUserAt < 60_000) {
+    return cachedFallbackLogUserId;
+  }
+  try {
+    const rows = await db
+      .select({ id: users.id })
+      .from(users)
+      .orderBy(asc(users.id))
+      .limit(1);
+    const id = rows[0]?.id ?? null;
+    if (id) {
+      cachedFallbackLogUserId = id;
+      cachedFallbackLogUserAt = now;
+    }
+    return id;
+  } catch {
+    return null;
+  }
+}
+
 export async function appendAgentLog(
   userId: number,
   level: LogLevel,
   moduleName: string,
   message: string
 ): Promise<void> {
+  const safeMsg = redactSensitiveText(message).slice(0, 1500);
+  const safeModule = moduleName.slice(0, 40);
   const timestampLabel = getTashkentTime(true);
-  const externalId = `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const externalId = `log-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   if (!isDatabaseConfigured) {
     const state = memEnsureState(userId);
     state.logs.push({
       id: externalId,
       timestamp: timestampLabel,
       level,
-      module: moduleName.slice(0, 40),
-      message: message.slice(0, 1000),
+      module: safeModule,
+      message: safeMsg,
     });
-    if (state.logs.length > 200) state.logs.splice(0, state.logs.length - 200);
+    if (state.logs.length > 400) state.logs.splice(0, state.logs.length - 400);
     return;
   }
   await db.insert(appLogs).values({
@@ -702,9 +784,173 @@ export async function appendAgentLog(
     externalId,
     timestampLabel,
     level,
-    module: moduleName.slice(0, 40),
-    message: message.slice(0, 1000),
+    module: safeModule,
+    message: safeMsg,
   });
+}
+
+/**
+ * Guaranteed non-throwing diagnostic logger for every backend lifecycle step.
+ * Redacts secrets automatically, mirrors to stdout/stderr, and writes to public.app_logs.
+ */
+export async function appendDiagnosticLog(
+  userId: number | null | undefined,
+  level: LogLevel,
+  moduleName: string,
+  message: string
+): Promise<void> {
+  const safeMsg = redactSensitiveText(message).slice(0, 1500);
+  const safeModule = moduleName.slice(0, 40);
+  const consoleLine = `[${safeModule}] [${level}] ${safeMsg}`;
+  if (level === 'ERROR') console.error(consoleLine);
+  else if (level === 'WARNING') console.warn(consoleLine);
+  else console.log(consoleLine);
+
+  try {
+    const resolvedId = await resolveDiagnosticUserId(userId);
+    if (!resolvedId) return;
+    await appendAgentLog(resolvedId, level, safeModule, safeMsg);
+  } catch {
+    // Logging must never crash the request flow
+  }
+}
+
+export interface AdminLogRecord {
+  id: number;
+  userId: number;
+  userUid: string;
+  userEmail: string;
+  userName: string;
+  externalId: string;
+  timestamp: string;
+  level: LogLevel;
+  module: string;
+  message: string;
+  createdAt: string;
+}
+
+export async function listAdminAppLogs(options: {
+  limit?: number;
+  level?: string;
+  module?: string;
+  userId?: number | null;
+  search?: string;
+  beforeId?: number | null;
+} = {}): Promise<{
+  logs: AdminLogRecord[];
+  hasMore: boolean;
+  nextCursor: number | null;
+}> {
+  const safeLimit = Math.max(1, Math.min(250, Math.floor(Number(options.limit) || 100)));
+  const levelFilter = options.level?.trim().toUpperCase() || '';
+  const moduleFilter = options.module?.trim().toLowerCase() || '';
+  const searchFilter = options.search?.trim().toLowerCase() || '';
+  const userIdFilter =
+    typeof options.userId === 'number' && Number.isFinite(options.userId) && options.userId > 0
+      ? Math.floor(options.userId)
+      : null;
+  const beforeId =
+    typeof options.beforeId === 'number' && Number.isFinite(options.beforeId) && options.beforeId > 0
+      ? Math.floor(options.beforeId)
+      : null;
+
+  if (!isDatabaseConfigured) {
+    const store = getMemoryStore();
+    const collected: AdminLogRecord[] = [];
+    let syntheticId = 1;
+    for (const [uid, st] of store.statesByUserId.entries()) {
+      const u = store.usersById.get(uid);
+      for (const l of st.logs) {
+        collected.push({
+          id: syntheticId++,
+          userId: uid,
+          userUid: u?.uid || String(uid),
+          userEmail: u?.email || '',
+          userName: u?.displayName || 'User',
+          externalId: l.id,
+          timestamp: l.timestamp,
+          level: l.level,
+          module: l.module,
+          message: l.message,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+    const filtered = collected
+      .sort((a, b) => b.id - a.id)
+      .filter((r) => (!levelFilter || r.level === levelFilter))
+      .filter((r) => (!moduleFilter || r.module.toLowerCase() === moduleFilter))
+      .filter((r) => (!userIdFilter || r.userId === userIdFilter))
+      .filter((r) => (!searchFilter || r.message.toLowerCase().includes(searchFilter) || r.module.toLowerCase().includes(searchFilter)))
+      .filter((r) => (beforeId === null || r.id < beforeId));
+    const hasMore = filtered.length > safeLimit;
+    const logs = hasMore ? filtered.slice(0, safeLimit) : filtered;
+    return {
+      logs,
+      hasMore,
+      nextCursor: hasMore && logs.length > 0 ? logs[logs.length - 1].id : null,
+    };
+  }
+
+  const conditions = [];
+  if (levelFilter) conditions.push(eq(appLogs.level, levelFilter));
+  if (moduleFilter) conditions.push(eq(appLogs.module, moduleFilter));
+  if (userIdFilter !== null) conditions.push(eq(appLogs.userId, userIdFilter));
+  if (beforeId !== null) conditions.push(lt(appLogs.id, beforeId));
+
+  const query = db
+    .select({
+      id: appLogs.id,
+      userId: appLogs.userId,
+      userUid: users.uid,
+      userEmail: users.email,
+      userName: users.displayName,
+      externalId: appLogs.externalId,
+      timestamp: appLogs.timestampLabel,
+      level: appLogs.level,
+      module: appLogs.module,
+      message: appLogs.message,
+      createdAt: appLogs.createdAt,
+    })
+    .from(appLogs)
+    .leftJoin(users, eq(users.id, appLogs.userId));
+
+  const rowsRaw = await (conditions.length > 0
+    ? query.where(conditions.length === 1 ? conditions[0] : and(...conditions))
+    : query
+  )
+    .orderBy(desc(appLogs.id))
+    .limit(searchFilter ? safeLimit * 3 : safeLimit + 1);
+
+  const filtered = searchFilter
+    ? rowsRaw.filter(
+        (r) =>
+          (r.message || '').toLowerCase().includes(searchFilter) ||
+          (r.module || '').toLowerCase().includes(searchFilter)
+      )
+    : rowsRaw;
+
+  const hasMore = filtered.length > safeLimit;
+  const sliced = hasMore ? filtered.slice(0, safeLimit) : filtered;
+  const logs: AdminLogRecord[] = sliced.map((r) => ({
+    id: r.id,
+    userId: r.userId,
+    userUid: r.userUid || String(r.userId),
+    userEmail: r.userEmail || '',
+    userName: r.userName || 'Foydalanuvchi',
+    externalId: r.externalId,
+    timestamp: r.timestamp,
+    level: (r.level === 'ERROR' || r.level === 'WARNING' || r.level === 'SUCCESS' ? r.level : 'INFO') as LogLevel,
+    module: r.module,
+    message: r.message,
+    createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString(),
+  }));
+
+  return {
+    logs,
+    hasMore,
+    nextCursor: hasMore && logs.length > 0 ? logs[logs.length - 1].id : null,
+  };
 }
 
 const MAX_STORED_MESSAGES_PER_CHAT = 200;

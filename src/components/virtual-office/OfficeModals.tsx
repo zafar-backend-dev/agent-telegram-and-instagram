@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
   Check,
   CheckCircle2,
+  ChevronUp,
   ClipboardCheck,
+  Loader2,
   MessageSquare,
   Plus,
   RotateCcw,
@@ -99,6 +101,9 @@ export function HistoryChatModal({
   messages,
   colleagueLogs,
   sending,
+  hasMore = false,
+  loadingMore = false,
+  onLoadEarlier,
   onSelectEmployee,
   onSendMessage,
   onSpeakMessage,
@@ -112,6 +117,9 @@ export function HistoryChatModal({
   messages: OfficeChatMessage[];
   colleagueLogs: ColleagueDialogue[];
   sending: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadEarlier?: (empId: string) => void;
   onSelectEmployee: (id: string) => void;
   onSendMessage: (empId: string, text: string) => void;
   onSpeakMessage: (empId: string, text: string) => void;
@@ -121,10 +129,45 @@ export function HistoryChatModal({
 }) {
   const [tab, setTab] = useState<'chat' | 'team'>('chat');
   const [draft, setDraft] = useState('');
-  if (!open) return null;
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const prependScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const wasLoadingRef = useRef(false);
 
   const activeEmp = employees.find((e) => e.id === activeEmployeeId) ?? employees[0];
   const empMsgs = messages.filter((m) => m.employeeId === activeEmp?.id);
+
+  // Restore scroll position cleanly when older messages are prepended
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (wasLoadingRef.current && !loadingMore && el && prependScrollRef.current) {
+      const diff = el.scrollHeight - prependScrollRef.current.prevHeight;
+      if (diff > 0) {
+        el.scrollTop = prependScrollRef.current.prevTop + diff;
+      }
+      prependScrollRef.current = null;
+    }
+    wasLoadingRef.current = loadingMore;
+  }, [loadingMore, empMsgs.length]);
+
+  // Scroll to bottom once when opening modal or changing selected employee
+  useEffect(() => {
+    if (!open || tab !== 'chat') return;
+    const el = listRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [open, tab, activeEmp?.id]);
+
+  if (!open) return null;
+
+  const triggerLoadEarlier = () => {
+    if (!activeEmp || !hasMore || loadingMore || !onLoadEarlier) return;
+    const el = listRef.current;
+    if (el) {
+      prependScrollRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+    }
+    onLoadEarlier(activeEmp.id);
+  };
 
   return (
     <div className={MODAL_BACKDROP} onClick={onClose}>
@@ -190,7 +233,38 @@ export function HistoryChatModal({
               </button>
             </div>
 
-            <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
+            <div
+              ref={listRef}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                if (el.scrollTop <= 48 && hasMore && !loadingMore && onLoadEarlier) {
+                  triggerLoadEarlier();
+                }
+              }}
+              className="flex-1 space-y-3 overflow-y-auto px-5 py-4"
+            >
+              {hasMore && onLoadEarlier && (
+                <div className="flex justify-center pb-1">
+                  <button
+                    type="button"
+                    disabled={loadingMore}
+                    onClick={triggerLoadEarlier}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-blue-400/35 bg-blue-500/15 px-3.5 py-1.5 text-[11.5px] font-medium text-sky-200 transition hover:bg-blue-500/25 disabled:opacity-60"
+                  >
+                    {loadingMore ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Yuklanmoqda...</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronUp className="h-3.5 w-3.5" />
+                        <span>Oldingi xabarlarni yuklash</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
               {empMsgs.length === 0 ? (
                 <p className="py-10 text-center text-xs text-slate-400">
                   {activeEmp.name} bilan hali suhbat boshlanmagan. Pastdan savol yozing yoki mikrofon orqali chaqiring.

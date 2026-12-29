@@ -5,8 +5,9 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './src/server/app.ts';
+import { ensureDatabaseSchemaReady, isDatabaseConfigured } from './src/db/index.ts';
+import { appendDiagnosticLog } from './src/db/agentSecrets.ts';
 import { autostartConnectedUserbots } from './src/server/telegramAgent.ts';
-import { autostartConnectedTelegramBots } from './src/server/telegramBotWorker.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +16,11 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
+  // Ensure new tables/columns (user_agents, agent_memory, user_tasks, conversations.agent_id, etc.) exist
+  await ensureDatabaseSchemaReady().catch((err) => {
+    console.warn('[DB] Startup migration warning:', err instanceof Error ? err.message : err);
+  });
+
   const app = createApiApp();
 
   // --- Frontend Dev Middleware or Static Production Build ---
@@ -24,9 +30,38 @@ async function startServer() {
         middlewareMode: true,
         hmr: false,
         ws: false,
+        watch: null,
       },
       appType: 'spa',
     });
+
+    // Prevent @vite/client from opening HMR/ping WebSockets in proxied iframe when HMR is disabled
+    app.get('/@vite/client', async (_req: Request, res: Response, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) {
+          next();
+          return;
+        }
+        const noopSocket =
+          '({ readyState: 3, addEventListener() {}, removeEventListener() {}, send() {}, close() {} })';
+        const patched = result.code
+          .replace(
+            /new WebSocket\(`\$\{socketProtocol\}:\/\/\$\{socketHost\}\?token=\$\{wsToken\}`[^)]*\)/g,
+            noopSocket
+          )
+          .replace(
+            /new WebSocket\(`\$\{socketProtocol\}:\/\/\$\{directSocketHost\}\?token=\$\{wsToken\}`[^)]*\)/g,
+            noopSocket
+          )
+          .replace(/async connect\(handlers\)\s*\{/, 'async connect(handlers) { return;')
+          .replace(/new WebSocket\(socketUrl,\s*["']vite-ping["']\)/g, noopSocket);
+        res.type('application/javascript').send(patched);
+      } catch (err) {
+        next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
@@ -48,9 +83,19 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    const encKey = (process.env.SECRETS_ENCRYPTION_KEY || '').trim();
+    const envGemKey = (process.env.GEMINI_API_KEY || '').trim();
+    void appendDiagnosticLog(
+      null,
+      'INFO',
+      'system',
+      `Server ishga tushdi: port=${PORT} env=${process.env.NODE_ENV || 'development'} ` +
+        `dbConfigured=${isDatabaseConfigured} secretsKeyPresent=${Boolean(encKey)} ` +
+        `secretsKeyLen=${encKey.length} secretsKeyIs64Hex=${/^[0-9a-fA-F]{64}$/.test(encKey)} ` +
+        `envGeminiKeyPresent=${Boolean(envGemKey)}`
+    );
     setTimeout(() => {
       void autostartConnectedUserbots();
-      void autostartConnectedTelegramBots();
     }, 1500);
   });
 }

@@ -1,13 +1,17 @@
 import { GoogleGenAI } from '@google/genai';
-import { getServerConfig } from '../../const.js';
 import {
   appendAgentLog,
   getDecryptedSecretsForUser,
-  listGeminiKeysDecrypted,
-  markGeminiKeyFailure,
-  markGeminiKeySuccess,
 } from '../db/agentSecrets.ts';
-import { readGlobalAiSettings } from '../db/globalSettings.ts';
+import {
+  SERVER_BUSY_MESSAGE_UZ,
+  getRotatedGeminiPool,
+  isBusyOr503Error,
+  isInvalidOrAuthError,
+  isQuotaOr429Error,
+  recordGeminiKeyFailure,
+  recordGeminiKeySuccess,
+} from './geminiKeyPool.ts';
 import {
   normalizeOmniRouteEndpoint,
   normalizeOmniRouteModel,
@@ -20,16 +24,6 @@ export interface AiMediaPart {
   mimeType: string;
   dataBase64: string;
   label: string;
-}
-
-const geminiCursorGlobal = globalThis as typeof globalThis & {
-  _geminiKeyCursor?: Map<number, number>;
-};
-function getGeminiKeyCursorMap(): Map<number, number> {
-  if (!geminiCursorGlobal._geminiKeyCursor) {
-    geminiCursorGlobal._geminiKeyCursor = new Map<number, number>();
-  }
-  return geminiCursorGlobal._geminiKeyCursor;
 }
 
 export interface AiReplyResult {
@@ -45,32 +39,9 @@ export interface AiReplyResult {
 export interface AiReplyFailure {
   ok: false;
   message: string;
+  httpStatus?: number;
+  allBusy?: boolean;
   skippedAttempts: Array<{ provider: string; label: string; reason: string }>;
-}
-
-function isQuotaError(status: number, message: string): boolean {
-  const m = message.toLowerCase();
-  return (
-    status === 429 ||
-    m.includes('429') ||
-    m.includes('resource_exhausted') ||
-    m.includes('quota') ||
-    m.includes('rate limit') ||
-    m.includes('rate_limit') ||
-    m.includes('too many requests')
-  );
-}
-
-function isInvalidKeyError(status: number, message: string): boolean {
-  const m = message.toLowerCase();
-  return (
-    status === 401 ||
-    status === 403 ||
-    m.includes('api_key_invalid') ||
-    m.includes('api key not valid') ||
-    m.includes('permission_denied') ||
-    m.includes('unauthorized')
-  );
 }
 
 function extractErrorDetails(err: unknown): { status: number; message: string } {
@@ -330,87 +301,27 @@ export async function generateAiReplyWithFailover(options: {
     ).catch(() => {});
   }
 
-  // 2. Try global ai_settings Gemini keys first (read-only), then legacy per-user pool as fallback
-  const globalAi = await readGlobalAiSettings();
-  const globalEnabled = globalAi.geminiApiKeys
-    .filter((k) => k.enabled && k.status !== 'invalid')
-    .map((k, idx) => ({
-      id: 0,
-      label: k.label || `Global #${idx + 1}`,
-      apiKey: k.apiKey,
-      keyMask: k.keyMask,
-      enabled: true,
-      status: k.status,
-      cooldownUntil: null as Date | null,
-      lastError: '',
-      successCount: 0,
-      errorCount: 0,
-      sortOrder: k.sortOrder,
-    }));
+  // 2. Shared round-robin Gemini API key pool (ai_settings + gemini_api_keys + ENV)
+  const pool = await getRotatedGeminiPool({
+    userId: options.userId,
+    advanceCursor: true,
+    includeCoolingFallback: false,
+  });
 
-  const keys = globalEnabled.length > 0 ? globalEnabled : await listGeminiKeysDecrypted(options.userId);
-  const now = Date.now();
-  const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
+  let geminiFailureMsg = SERVER_BUSY_MESSAGE_UZ;
+  let geminiFailureStatus = 503;
 
-  // Prefer keys not currently in cooldown; if all are in cooldown, try the one expiring soonest last-resort.
-  const readyKeys = enabledKeys.filter(
-    (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
-  );
-  const coolingKeys = enabledKeys
-    .filter((k) => k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil.getTime() > now)
-    .sort((a, b) => (a.cooldownUntil?.getTime() ?? 0) - (b.cooldownUntil?.getTime() ?? 0));
-
-  const candidates = [...readyKeys, ...coolingKeys];
-
-  let geminiFailureMsg =
-    'AI xizmati vaqtincha sozlanmagan. Administrator bilan bog‘laning.';
-
-  // If no DB keys, fall back to server process.env.GEMINI_API_KEY only if present
-  if (candidates.length === 0) {
-    const envKey = getServerConfig().keys.geminiApiKey;
-    if (envKey) {
-      const envRes = await callSingleGeminiKey({
-        apiKey: envKey,
-        model: geminiModel,
-        systemPrompt: options.systemPrompt,
-        history: options.history,
-        userMessage: options.userMessage,
-        mediaParts: options.mediaParts,
-      });
-      if (envRes.ok) {
-        return {
-          ok: true,
-          text: envRes.text,
-          provider: 'gemini_pool',
-          model: geminiModel,
-          keyLabel: 'Server GEMINI_API_KEY',
-          latencyMs: envRes.latencyMs,
-          skippedAttempts,
-        };
-      }
-      skippedAttempts.push({
-        provider: 'gemini_pool',
-        label: 'Server GEMINI_API_KEY',
-        reason: envRes.message,
-      });
-      geminiFailureMsg = `Gemini xatoligi: ${envRes.message}`;
+  if (pool.orderedKeys.length === 0) {
+    if (pool.allBusyOrExhausted) {
+      geminiFailureMsg = SERVER_BUSY_MESSAGE_UZ;
+      geminiFailureStatus = 503;
+    } else {
+      geminiFailureMsg =
+        'AI xizmati vaqtincha sozlanmagan. Administrator bilan bog‘laning.';
+      geminiFailureStatus = 503;
     }
   } else {
-    // Deterministic round-robin cursor per user so Gemini keys alternate evenly across calls
-    const cursorMap = getGeminiKeyCursorMap();
-    let orderedCandidates: typeof candidates;
-    if (readyKeys.length > 1) {
-      const startOffset = (cursorMap.get(options.userId) ?? 0) % readyKeys.length;
-      orderedCandidates = [
-        ...readyKeys.slice(startOffset),
-        ...readyKeys.slice(0, startOffset),
-        ...coolingKeys,
-      ];
-    } else {
-      orderedCandidates = candidates;
-    }
-
-    for (const keyItem of orderedCandidates) {
+    for (const keyItem of pool.orderedKeys) {
       const res = await callSingleGeminiKey({
         apiKey: keyItem.apiKey,
         model: geminiModel,
@@ -421,13 +332,7 @@ export async function generateAiReplyWithFailover(options: {
       });
 
       if (res.ok) {
-        if (readyKeys.length > 1) {
-          const succeededIdx = readyKeys.findIndex((k) => k.id === keyItem.id);
-          if (succeededIdx >= 0) {
-            cursorMap.set(options.userId, (succeededIdx + 1) % readyKeys.length);
-          }
-        }
-        if (keyItem.id > 0) await markGeminiKeySuccess(keyItem.id).catch(() => {});
+        await recordGeminiKeySuccess(keyItem).catch(() => {});
         return {
           ok: true,
           text: res.text,
@@ -439,40 +344,25 @@ export async function generateAiReplyWithFailover(options: {
         };
       }
 
-      const quotaHit = isQuotaError(res.status, res.message);
-      const invalidHit = isInvalidKeyError(res.status, res.message);
-
-      if (quotaHit) {
-        const cooldownSec = keyItem.errorCount >= 3 ? 300 : 60;
-        if (keyItem.id > 0) {
-          await markGeminiKeyFailure(
-            keyItem.id,
-            'cooldown',
-            `Limit tugadi — ${cooldownSec}s kutishda`,
-            cooldownSec
-          ).catch(() => {});
-        }
-      } else if (invalidHit) {
-        if (keyItem.id > 0) {
-          await markGeminiKeyFailure(
-            keyItem.id,
-            'invalid',
-            'API kalit noto‘g‘ri yoki ruxsat yo‘q'
-          ).catch(() => {});
-        }
-      } else if (keyItem.id > 0) {
-        await markGeminiKeyFailure(keyItem.id, 'cooldown', res.message, 30).catch(() => {});
-      }
+      const fail = await recordGeminiKeyFailure(keyItem, res.status, res.message);
+      const reason =
+        fail.classified === 'quota'
+          ? 'Limit tugadi (429)'
+          : fail.classified === 'busy'
+          ? 'Server band (503)'
+          : fail.classified === 'invalid'
+          ? 'Noto‘g‘ri kalit'
+          : 'Vaqtincha xatolik';
 
       skippedAttempts.push({
         provider: 'gemini_pool',
         label: keyItem.label,
-        reason: quotaHit ? 'Limit tugadi (429)' : invalidHit ? 'Noto‘g‘ri kalit' : 'Vaqtincha xatolik',
+        reason,
       });
     }
 
-    geminiFailureMsg =
-      'AI xizmati hozircha band yoki limiti tugagan. Birozdan keyin qayta urinib ko‘ring.';
+    geminiFailureMsg = SERVER_BUSY_MESSAGE_UZ;
+    geminiFailureStatus = 503;
   }
 
   // 3. In 'auto' mode ONLY, fall back to OmniRoute if an HTTPS tunnel URL (or allowed local URL) is configured
@@ -518,6 +408,8 @@ export async function generateAiReplyWithFailover(options: {
   return {
     ok: false,
     message: geminiFailureMsg,
+    httpStatus: geminiFailureStatus,
+    allBusy: geminiFailureMsg === SERVER_BUSY_MESSAGE_UZ,
     skippedAttempts,
   };
 }
@@ -633,88 +525,25 @@ export async function streamAiReplyWithFailover(options: {
   const geminiModel = (options.overrideGeminiModel || secrets.geminiModel || 'gemini-helium').trim();
   const skippedAttempts: Array<{ provider: string; label: string; reason: string }> = [];
 
-  const globalAi = await readGlobalAiSettings();
-  const globalEnabled = globalAi.geminiApiKeys
-    .filter((k) => k.enabled && k.status !== 'invalid')
-    .map((k, idx) => ({
-      id: 0,
-      label: k.label || `Global #${idx + 1}`,
-      apiKey: k.apiKey,
-      keyMask: k.keyMask,
-      enabled: true,
-      status: k.status,
-      cooldownUntil: null as Date | null,
-      lastError: '',
-      successCount: 0,
-      errorCount: 0,
-      sortOrder: k.sortOrder,
-    }));
+  const pool = await getRotatedGeminiPool({
+    userId: options.userId,
+    advanceCursor: true,
+    includeCoolingFallback: false,
+  });
 
-  const keys = globalEnabled.length > 0 ? globalEnabled : await listGeminiKeysDecrypted(options.userId);
-  const now = Date.now();
-  const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
-  const readyKeys = enabledKeys.filter(
-    (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
-  );
-  const coolingKeys = enabledKeys
-    .filter((k) => k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil.getTime() > now)
-    .sort((a, b) => (a.cooldownUntil?.getTime() ?? 0) - (b.cooldownUntil?.getTime() ?? 0));
-
-  const candidates = [...readyKeys, ...coolingKeys];
-
-  if (candidates.length === 0) {
-    const envKey = getServerConfig().keys.geminiApiKey;
-    if (!envKey) {
-      return {
-        ok: false,
-        message: 'Faol Gemini API kaliti topilmadi.',
-        skippedAttempts,
-      };
-    }
-    const envRes = await streamSingleGeminiKey({
-      apiKey: envKey,
-      model: geminiModel,
-      systemPrompt: options.systemPrompt,
-      history: options.history,
-      userMessage: options.userMessage,
-      mediaParts: options.mediaParts,
-      signal: options.signal,
-      onDelta: options.onDelta,
-    });
-    if (envRes.ok) {
-      return {
-        ok: true,
-        text: envRes.text,
-        provider: 'gemini_pool',
-        model: geminiModel,
-        keyLabel: 'Server GEMINI_API_KEY',
-        latencyMs: envRes.latencyMs,
-        skippedAttempts,
-      };
-    }
-    skippedAttempts.push({
-      provider: 'gemini_pool',
-      label: 'Server GEMINI_API_KEY',
-      reason: envRes.message,
-    });
+  if (pool.orderedKeys.length === 0) {
     return {
       ok: false,
-      message: `Gemini xatoligi: ${envRes.message}`,
+      message: pool.allBusyOrExhausted
+        ? SERVER_BUSY_MESSAGE_UZ
+        : 'Faol Gemini API kaliti topilmadi.',
+      httpStatus: 503,
+      allBusy: pool.allBusyOrExhausted,
       skippedAttempts,
     };
   }
 
-  const cursorMap = getGeminiKeyCursorMap();
-  const orderedCandidates =
-    readyKeys.length > 1
-      ? [
-          ...readyKeys.slice((cursorMap.get(options.userId) ?? 0) % readyKeys.length),
-          ...readyKeys.slice(0, (cursorMap.get(options.userId) ?? 0) % readyKeys.length),
-          ...coolingKeys,
-        ]
-      : candidates;
-
-  for (const keyItem of orderedCandidates) {
+  for (const keyItem of pool.orderedKeys) {
     if (options.signal?.aborted) break;
     let emittedAny = false;
     const res = await streamSingleGeminiKey({
@@ -732,11 +561,7 @@ export async function streamAiReplyWithFailover(options: {
     });
 
     if (res.ok) {
-      if (readyKeys.length > 1) {
-        const idx = readyKeys.findIndex((k) => k.id === keyItem.id);
-        if (idx >= 0) cursorMap.set(options.userId, (idx + 1) % readyKeys.length);
-      }
-      if (keyItem.id > 0) await markGeminiKeySuccess(keyItem.id).catch(() => {});
+      await recordGeminiKeySuccess(keyItem).catch(() => {});
       return {
         ok: true,
         text: res.text,
@@ -750,39 +575,36 @@ export async function streamAiReplyWithFailover(options: {
 
     // Never retry a second key if partial tokens already streamed to the user
     if (emittedAny) {
-      return { ok: false, message: res.message, skippedAttempts };
+      return {
+        ok: false,
+        message: isQuotaOr429Error(res.status, res.message) || isBusyOr503Error(res.status, res.message)
+          ? SERVER_BUSY_MESSAGE_UZ
+          : res.message,
+        httpStatus: isInvalidOrAuthError(res.status, res.message) ? 403 : 503,
+        skippedAttempts,
+      };
     }
 
-    const quotaHit = isQuotaError(res.status, res.message);
-    const invalidHit = isInvalidKeyError(res.status, res.message);
-    if (keyItem.id > 0) {
-      if (quotaHit) {
-        await markGeminiKeyFailure(
-          keyItem.id,
-          'cooldown',
-          `Limit tugadi — 60s kutishda`,
-          60
-        ).catch(() => {});
-      } else if (invalidHit) {
-        await markGeminiKeyFailure(
-          keyItem.id,
-          'invalid',
-          'API kalit noto‘g‘ri yoki ruxsat yo‘q'
-        ).catch(() => {});
-      } else {
-        await markGeminiKeyFailure(keyItem.id, 'cooldown', res.message, 30).catch(() => {});
-      }
-    }
+    const fail = await recordGeminiKeyFailure(keyItem, res.status, res.message);
     skippedAttempts.push({
       provider: 'gemini_pool',
       label: keyItem.label,
-      reason: quotaHit ? 'Limit tugadi (429)' : invalidHit ? 'Noto‘g‘ri kalit' : 'Vaqtincha xatolik',
+      reason:
+        fail.classified === 'quota'
+          ? 'Limit tugadi (429)'
+          : fail.classified === 'busy'
+          ? 'Server band (503)'
+          : fail.classified === 'invalid'
+          ? 'Noto‘g‘ri kalit'
+          : 'Vaqtincha xatolik',
     });
   }
 
   return {
     ok: false,
-    message: 'Barcha Gemini API kalitlari xatolik yoki limit holatida.',
+    message: SERVER_BUSY_MESSAGE_UZ,
+    httpStatus: 503,
+    allBusy: true,
     skippedAttempts,
   };
 }

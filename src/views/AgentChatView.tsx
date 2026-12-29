@@ -1,11 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { AlertTriangle, RefreshCw, X } from 'lucide-react';
-import type { AgentChatSnapshot } from '../types';
+import type { AgentChatSnapshot, AgentPersonaId } from '../types';
 import {
+  clearAgentChatMessages,
+  createOfficeTask,
+  deleteOfficeTask,
   fetchAgentChatContext,
+  fetchAgentChatMessages,
+  fetchVirtualOfficeBootstrap,
   sendAgentChatMessage,
   streamAgentChatMessage,
+  updateOfficeTask,
+  updateVirtualOfficeAgent,
 } from '../services/api';
 import { VirtualOffice3D } from '../components/virtual-office/VirtualOffice3D';
 import { PhotorealOfficeStage } from '../components/virtual-office/PhotorealOfficeStage';
@@ -38,7 +45,6 @@ import {
   INITIAL_COLLOQUIES,
   INITIAL_EMPLOYEES,
   INITIAL_NOTIFICATIONS,
-  INITIAL_TASKS,
   buildLocalGreetingReply,
   formatOfficeTime,
   type ColleagueDialogue,
@@ -55,14 +61,22 @@ interface AgentChatViewProps {
   onNotify?: (tone: 'success' | 'error' | 'info', message: string) => void;
 }
 
-const STORAGE_KEYS = {
-  employees: 'agent_vo_employees_v8',
-  tasks: 'agent_vo_tasks_v2',
-  messages: 'agent_vo_messages_v1',
-  colleagueLogs: 'agent_vo_colleagues_v1',
-  notifications: 'agent_vo_notifications_v1',
-  settings: 'agent_vo_settings_v6',
+const PERSONA_TO_EMP_ID: Record<AgentPersonaId, string> = {
+  commander: 'javlon',
+  analyst: 'madina',
+  sentinel: 'sardor',
+  scout: 'aziz',
 };
+
+const SETTINGS_STORAGE_KEY = 'agent_vo_ui_prefs_v7';
+const CHAT_PAGE_LIMIT = 40;
+const MAX_MESSAGES_IN_STATE = 160;
+
+function trimMessagesBound(list: OfficeChatMessage[]): OfficeChatMessage[] {
+  return list.length > MAX_MESSAGES_IN_STATE
+    ? list.slice(list.length - MAX_MESSAGES_IN_STATE)
+    : list;
+}
 
 function readJsonStorage<T>(key: string, fallback: T): T {
   try {
@@ -75,33 +89,12 @@ function readJsonStorage<T>(key: string, fallback: T): T {
   }
 }
 
-function hydrateEmployees(): VirtualEmployee[] {
-  const saved = readJsonStorage<VirtualEmployee[] | null>(STORAGE_KEYS.employees, null);
-  if (!Array.isArray(saved) || saved.length === 0) return INITIAL_EMPLOYEES;
-
-  const baseById = new Map(INITIAL_EMPLOYEES.map((e) => [e.id, e]));
-  return saved.slice(0, 10).map((emp, idx) => {
-    const fresh = baseById.get(emp.id);
-    return {
-      ...emp,
-      avatar:
-        fresh?.avatar ||
-        (typeof emp.avatar === 'string' &&
-        (emp.avatar.startsWith('data:') || emp.avatar.startsWith('/') || emp.avatar.startsWith('http'))
-          ? emp.avatar
-          : AVATAR_POOL[idx % AVATAR_POOL.length]),
-      statusKind: fresh?.statusKind ?? emp.statusKind,
-      statusLabel: fresh?.statusLabel ?? emp.statusLabel,
-      telegramActive: fresh?.telegramActive ?? false,
-      voiceName: fresh?.voiceName ?? emp.voiceName,
-      gender: fresh?.gender ?? emp.gender,
-      outfitColor: fresh?.outfitColor ?? emp.outfitColor,
-      accentColor: fresh?.accentColor ?? emp.accentColor,
-      hairColor: fresh?.hairColor ?? emp.hairColor,
-      skinColor: fresh?.skinColor ?? emp.skinColor,
-      memory: Array.isArray(emp.memory) ? emp.memory : [],
-    };
-  });
+function hydrateDefaultEmployees(): VirtualEmployee[] {
+  return INITIAL_EMPLOYEES.map((emp) => ({
+    ...emp,
+    telegramActive: emp.id === 'javlon',
+    memory: [],
+  }));
 }
 
 function wmoToSafeCode(code: unknown): number {
@@ -148,31 +141,16 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
   const navigate = useNavigate();
   const rootRef = useRef<HTMLDivElement | null>(null);
 
-  const [employees, setEmployees] = useState<VirtualEmployee[]>(() => hydrateEmployees());
-  const [tasks, setTasks] = useState<OfficeTask[]>(() => {
-    const saved = readJsonStorage<OfficeTask[]>(STORAGE_KEYS.tasks, INITIAL_TASKS);
-    return Array.isArray(saved) ? saved : INITIAL_TASKS;
-  });
-  const [messages, setMessages] = useState<OfficeChatMessage[]>(() => {
-    const saved = readJsonStorage<OfficeChatMessage[]>(STORAGE_KEYS.messages, []);
-    return Array.isArray(saved) ? saved : [];
-  });
-  const [colleagueLogs, setColleagueLogs] = useState<ColleagueDialogue[]>(() => {
-    const saved = readJsonStorage<ColleagueDialogue[]>(
-      STORAGE_KEYS.colleagueLogs,
-      INITIAL_COLLOQUIES
-    );
-    return Array.isArray(saved) ? saved : INITIAL_COLLOQUIES;
-  });
-  const [notifications, setNotifications] = useState<OfficeNotification[]>(() => {
-    const saved = readJsonStorage<OfficeNotification[]>(
-      STORAGE_KEYS.notifications,
-      INITIAL_NOTIFICATIONS
-    );
-    return Array.isArray(saved) ? saved : INITIAL_NOTIFICATIONS;
-  });
+  const [employees, setEmployees] = useState<VirtualEmployee[]>(() => hydrateDefaultEmployees());
+  const [tasks, setTasks] = useState<OfficeTask[]>([]);
+  const [messages, setMessages] = useState<OfficeChatMessage[]>([]);
+  const [messagesHasMore, setMessagesHasMore] = useState(false);
+  const [messagesNextCursor, setMessagesNextCursor] = useState<number | null>(null);
+  const [loadingEarlierMessages, setLoadingEarlierMessages] = useState(false);
+  const [colleagueLogs, setColleagueLogs] = useState<ColleagueDialogue[]>(INITIAL_COLLOQUIES);
+  const [notifications, setNotifications] = useState<OfficeNotification[]>(INITIAL_NOTIFICATIONS);
   const [settings, setSettings] = useState<OfficeSettings>(() => {
-    const saved = readJsonStorage<Partial<OfficeSettings>>(STORAGE_KEYS.settings, {});
+    const saved = readJsonStorage<Partial<OfficeSettings>>(SETTINGS_STORAGE_KEY, {});
     const safeLang =
       saved.language === 'tr' || saved.language === 'ru'
         ? 'uz'
@@ -239,8 +217,11 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
   });
   const [snapshot, setSnapshot] = useState<AgentChatSnapshot | null>(null);
 
-  // Imperative refs for speech cleanup & fresh async callbacks
+  // Imperative refs for speech cleanup, single-channel guards & fresh async callbacks
   const chatAbortRef = useRef<AbortController | null>(null);
+  const historyLoadAbortRef = useRef<AbortController | null>(null);
+  const streamRafRef = useRef<number>(0);
+  const pendingStreamTextRef = useRef<string>('');
   const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsStopRef = useRef<(() => void) | null>(null);
   const lastTtsRef = useRef<{ employee: VirtualEmployee; text: string } | null>(null);
@@ -248,6 +229,10 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
   const settingsRef = useRef(settings);
   const messagesRef = useRef(messages);
   const tasksRef = useRef(tasks);
+  const messagesNextCursorRef = useRef<number | null>(messagesNextCursor);
+  const loadingEarlierRef = useRef(loadingEarlierMessages);
+  messagesNextCursorRef.current = messagesNextCursor;
+  loadingEarlierRef.current = loadingEarlierMessages;
 
   employeesRef.current = employees;
   settingsRef.current = settings;
@@ -267,50 +252,89 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
     };
   }, []);
 
-  // Persist changes to localStorage
+  // Hydrate authenticated user's isolated 4 agents, chat history, memories, and tasks from DB
   useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEYS.employees, JSON.stringify(employees));
-    } catch {
-      // ignore quota errors
-    }
-  }, [employees]);
+    let active = true;
+    void fetchVirtualOfficeBootstrap().then((res) => {
+      if (!active || !res.ok || !res.data) return;
+      const { agents, messages: dbMessages, memory, tasks: dbTasks } = res.data;
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEYS.tasks, JSON.stringify(tasks));
-    } catch {
-      // ignore quota errors
-    }
-  }, [tasks]);
+      if (Array.isArray(agents) && agents.length > 0) {
+        const memByEmp = new Map<string, string[]>();
+        for (const m of memory || []) {
+          const list = memByEmp.get(m.employeeId) || [];
+          list.push(`${m.key}: ${m.value}`);
+          memByEmp.set(m.employeeId, list);
+        }
+        const byId = new Map(INITIAL_EMPLOYEES.map((e) => [e.id, e]));
+        const hydrated = agents.map((ag, idx) => {
+          const base = byId.get(ag.employeeId) || INITIAL_EMPLOYEES[idx % INITIAL_EMPLOYEES.length];
+          return {
+            ...base,
+            id: ag.employeeId,
+            personaId: ag.agentId,
+            name: ag.name || base.name,
+            role: ag.role || base.role,
+            systemPrompt: ag.systemPrompt || base.systemPrompt,
+            avatar: base.avatar || AVATAR_POOL[idx % AVATAR_POOL.length],
+            statusKind: base.statusKind,
+            statusLabel: ag.statusLabel || base.statusLabel,
+            telegramActive: ag.employeeId === 'javlon',
+            memory: (memByEmp.get(ag.employeeId) || []).slice(0, 12),
+          };
+        });
+        setEmployees(hydrated);
+        const postureMap: Record<string, EmployeePosture> = {};
+        for (const ag of agents) {
+          postureMap[ag.employeeId] = ag.posture === 'stand' ? 'standing' : 'seated';
+        }
+        setEmployeePostures((prev) => ({ ...prev, ...postureMap }));
+      }
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEYS.messages, JSON.stringify(messages.slice(-200)));
-    } catch {
-      // ignore quota errors
-    }
-  }, [messages]);
+      if (Array.isArray(dbMessages)) {
+        setMessages(
+          trimMessagesBound(
+            dbMessages.map((m) => ({
+              id: m.id,
+              cursorId: m.cursorId,
+              employeeId: m.agentId ? (PERSONA_TO_EMP_ID[m.agentId] || 'javlon') : 'javlon',
+              role: m.role,
+              text: m.text,
+              timestamp: m.timestamp,
+              source: 'text',
+              isError: m.isError,
+            }))
+          )
+        );
+        setMessagesHasMore(Boolean(res.data.messagesHasMore));
+        setMessagesNextCursor(
+          typeof res.data.messagesNextCursor === 'number' ? res.data.messagesNextCursor : null
+        );
+      }
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEYS.colleagueLogs, JSON.stringify(colleagueLogs.slice(-80)));
-    } catch {
-      // ignore quota errors
-    }
-  }, [colleagueLogs]);
+      if (Array.isArray(dbTasks)) {
+        setTasks(
+          dbTasks.map((t) => ({
+            id: t.id,
+            title: t.title,
+            completed: t.status === 'done',
+            assigneeId: t.employeeId || 'javlon',
+            priority: t.priority === 'high' ? 'high' : t.priority === 'low' ? 'low' : 'medium',
+            dueLabel: t.dueLabel || 'Bugun',
+            createdAt: t.dueLabel || 'Bugun',
+          }))
+        );
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
+  // Persist only non-sensitive UI visual/voice preferences locally
   useEffect(() => {
     try {
-      window.localStorage.setItem(STORAGE_KEYS.notifications, JSON.stringify(notifications.slice(-40)));
-    } catch {
-      // ignore quota errors
-    }
-  }, [notifications]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings));
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
     } catch {
       // ignore quota errors
     }
@@ -326,9 +350,16 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
     }
   }, [routeAgentId, employees, activeEmployeeId]);
 
-  // Live clock
+  // Live clock synced to minute changes (prevents unnecessary 1s full-tree re-renders)
   useEffect(() => {
-    const t = window.setInterval(() => setNow(new Date()), 1000);
+    const t = window.setInterval(() => {
+      setNow((prev) => {
+        const next = new Date();
+        return prev.getMinutes() === next.getMinutes() && prev.getHours() === next.getHours()
+          ? prev
+          : next;
+      });
+    }, 15_000);
     return () => window.clearInterval(t);
   }, []);
 
@@ -470,13 +501,73 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
     [onNotify, pushNotification, stopSpeaking]
   );
 
-  // Cleanup chat & speech streams on unmount
+  // Cleanup chat, history pagination, rAF & speech streams on unmount
   useEffect(() => {
     return () => {
       chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      historyLoadAbortRef.current?.abort();
+      historyLoadAbortRef.current = null;
+      if (streamRafRef.current) {
+        cancelAnimationFrame(streamRafRef.current);
+        streamRafRef.current = 0;
+      }
       stopSpeaking();
     };
   }, [stopSpeaking]);
+
+  const handleLoadEarlierMessages = useCallback(async (empId: string) => {
+    if (loadingEarlierRef.current) return;
+    const cursor = messagesNextCursorRef.current;
+    if (cursor === null) {
+      setMessagesHasMore(false);
+      return;
+    }
+
+    historyLoadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    historyLoadAbortRef.current = ctrl;
+    setLoadingEarlierMessages(true);
+
+    try {
+      const emp = employeesRef.current.find((e) => e.id === empId);
+      const res = await fetchAgentChatMessages({
+        limit: CHAT_PAGE_LIMIT,
+        beforeId: cursor,
+        signal: ctrl.signal,
+        ...(emp?.personaId && messagesRef.current.length === 0 ? { agentId: emp.personaId } : {}),
+      });
+      if (ctrl.signal.aborted || !res.ok) return;
+
+      const olderMapped: OfficeChatMessage[] = res.messages.map((m) => ({
+        id: m.id,
+        cursorId: m.cursorId,
+        employeeId: m.agentId ? (PERSONA_TO_EMP_ID[m.agentId] || 'javlon') : 'javlon',
+        role: m.role,
+        text: m.text,
+        timestamp: m.timestamp,
+        source: 'text',
+        isError: m.isError,
+      }));
+
+      setMessages((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const uniqueOlder = olderMapped.filter((m) => !seen.has(m.id));
+        if (uniqueOlder.length === 0) return prev;
+        const merged = [...uniqueOlder, ...prev];
+        return merged.length > MAX_MESSAGES_IN_STATE
+          ? merged.slice(0, MAX_MESSAGES_IN_STATE)
+          : merged;
+      });
+      setMessagesHasMore(res.hasMore);
+      setMessagesNextCursor(res.nextCursor);
+    } finally {
+      if (historyLoadAbortRef.current === ctrl) {
+        historyLoadAbortRef.current = null;
+        setLoadingEarlierMessages(false);
+      }
+    }
+  }, []);
 
   const callEmployee = useCallback(
     (empId: string, speakGreeting = true, zoomFocus = true) => {
@@ -503,6 +594,11 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
 
   const handlePostureChange = useCallback((empId: string, posture: EmployeePosture) => {
     setEmployeePostures((prev) => (prev[empId] === posture ? prev : { ...prev, [empId]: posture }));
+    if (posture === 'standing' || posture === 'seated') {
+      void updateVirtualOfficeAgent(empId, {
+        posture: posture === 'standing' ? 'stand' : 'sit',
+      });
+    }
   }, []);
 
   const executePhysicalCommand = useCallback(
@@ -558,39 +654,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         return;
       }
 
-      // 2) Only Javlon is active for Telegram + AI text chat; others remain passive in the office
-      if (emp.id !== 'javlon' && !emp.telegramActive) {
-        const tsPassive = formatOfficeTime(new Date());
-        const passiveReply =
-          'Hozircha men passiv (ofisda) holatdaman. Telegram va faol chat uchun Javlonga murojaat qiling.';
-        setActiveEmployeeId(emp.id);
-        setVoicePopupOpen(true);
-        setVoiceHeadline(`${emp.name}:`);
-        setVoiceSubtitle(passiveReply);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `m-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-            employeeId: emp.id,
-            role: 'user',
-            text,
-            timestamp: tsPassive,
-            source,
-          },
-          {
-            id: `m-a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-            employeeId: emp.id,
-            role: 'assistant',
-            text: passiveReply,
-            timestamp: tsPassive,
-            source,
-          },
-        ]);
-        if (settingsRef.current.autoSpeakReply) {
-          void speakForEmployee(emp, passiveReply);
-        }
-        return;
-      }
+      // 2) All 4 per-user agents (Javlon, Madina, Sardor, Aziz) respond using their own isolated DB context & rotated Gemini key pool.
 
       chatAbortRef.current?.abort();
       const requestCtrl = new AbortController();
@@ -611,18 +675,20 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
       setVoicePopupOpen(true);
       setVoiceHeadline(`${emp.name}:`);
       setVoiceSubtitle('');
-      setMessages((prev) => [
-        ...prev,
-        userMsg,
-        {
-          id: aiMsgId,
-          employeeId: emp.id,
-          role: 'assistant',
-          text: '',
-          timestamp: ts,
-          source,
-        },
-      ]);
+      setMessages((prev) =>
+        trimMessagesBound([
+          ...prev,
+          userMsg,
+          {
+            id: aiMsgId,
+            employeeId: emp.id,
+            role: 'assistant',
+            text: '',
+            timestamp: ts,
+            source,
+          },
+        ])
+      );
       setSendingAi(true);
 
       const empHistory = messagesRef.current
@@ -667,19 +733,34 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
             if (requestCtrl.signal.aborted) return;
           }
 
+          pendingStreamTextRef.current = '';
+          const flushStreamText = () => {
+            streamRafRef.current = 0;
+            if (requestCtrl.signal.aborted) return;
+            const latest = pendingStreamTextRef.current;
+            setVoiceSubtitle(latest);
+            setMessages((prev) =>
+              prev.map((m) => (m.id === aiMsgId ? { ...m, text: latest } : m))
+            );
+          };
+
           const streamRes = await streamAgentChatMessage(
             requestPayload,
             {
               onDelta: (_chunk, accumulated) => {
                 if (requestCtrl.signal.aborted) return;
-                setVoiceSubtitle(accumulated);
-                setMessages((prev) =>
-                  prev.map((m) => (m.id === aiMsgId ? { ...m, text: accumulated } : m))
-                );
+                pendingStreamTextRef.current = accumulated;
+                if (!streamRafRef.current) {
+                  streamRafRef.current = requestAnimationFrame(flushStreamText);
+                }
               },
             },
             requestCtrl.signal
           );
+          if (streamRafRef.current) {
+            cancelAnimationFrame(streamRafRef.current);
+            streamRafRef.current = 0;
+          }
 
           if (streamRes.reply.trim()) {
             finalReply = streamRes.reply.trim();
@@ -711,15 +792,18 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         let usedFallback = false;
         if (!finalReply) {
           usedFallback = true;
-          finalReply = buildLocalGreetingReply(
-            emp,
-            currentTasks,
-            employeesRef.current,
-            settingsRef.current.language
-          );
+          finalReply = serverBusy
+            ? 'Server band, birozdan keyin urinib ko‘ring.'
+            : lastErrMessage ||
+              buildLocalGreetingReply(
+                emp,
+                currentTasks,
+                employeesRef.current,
+                settingsRef.current.language
+              );
           const busyNote = serverBusy
-            ? 'Server band — qisqa ofis holati bilan javob berildi.'
-            : lastErrMessage || 'Server vaqtincha javob bermadi — qisqa ofis javobi berildi.';
+            ? 'Server band, birozdan keyin urinib ko‘ring.'
+            : lastErrMessage || 'Server vaqtincha javob bermadi.';
           pushNotification(`${emp.name} — server holati`, busyNote, 'warning');
           onNotify?.(serverBusy ? 'error' : 'info', busyNote);
         }
@@ -792,41 +876,54 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
 
   const handleToggleTask = useCallback(
     (taskId: string) => {
+      const target = tasks.find((t) => t.id === taskId);
+      if (!target) return;
+      const nextDone = !target.completed;
       setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id !== taskId) return t;
-          const nextDone = !t.completed;
-          if (nextDone) {
-            pushNotification('Vazifa bajarildi', `"${t.title}" yakunlandi.`, 'success');
-          }
-          return { ...t, completed: nextDone };
-        })
+        prev.map((t) => (t.id === taskId ? { ...t, completed: nextDone } : t))
       );
+      if (nextDone) {
+        pushNotification('Vazifa bajarildi', `"${target.title}" yakunlandi.`, 'success');
+      }
+      void updateOfficeTask(taskId, { status: nextDone ? 'done' : 'pending' });
     },
-    [pushNotification]
+    [pushNotification, tasks]
   );
 
   const handleAddTask = useCallback(
     (title: string, assigneeId: string, priority: OfficeTask['priority']) => {
-      const next: OfficeTask = {
-        id: `task-${Date.now()}`,
-        title,
-        completed: false,
-        assigneeId,
-        priority,
-        dueLabel: 'Bugun',
-        createdAt: formatOfficeTime(new Date()),
-      };
-      setTasks((prev) => [next, ...prev]);
       const owner = employees.find((e) => e.id === assigneeId)?.name ?? 'Jamoa';
-      pushNotification('Yangi vazifa qo‘shildi', `${title} → ${owner}`, 'info');
-      onNotify?.('success', `Vazifa ${owner}ga biriktirildi.`);
+      void createOfficeTask({
+        employeeId: assigneeId,
+        title,
+        status: 'pending',
+        priority: priority === 'high' ? 'high' : priority === 'low' ? 'low' : 'normal',
+        dueLabel: 'Bugun',
+      }).then((res) => {
+        if (res.ok && res.data) {
+          const next: OfficeTask = {
+            id: res.data.id,
+            title: res.data.title,
+            completed: res.data.status === 'done',
+            assigneeId: res.data.employeeId,
+            priority,
+            dueLabel: res.data.dueLabel || 'Bugun',
+            createdAt: formatOfficeTime(new Date()),
+          };
+          setTasks((prev) => [next, ...prev]);
+          pushNotification('Yangi vazifa qo‘shildi', `${title} → ${owner}`, 'info');
+          onNotify?.('success', `Vazifa ${owner}ga biriktirildi.`);
+        } else {
+          onNotify?.('error', res.message || 'Vazifani saqlab bo‘lmadi.');
+        }
+      });
     },
     [employees, onNotify, pushNotification]
   );
 
   const handleDeleteTask = useCallback((taskId: string) => {
     setTasks((prev) => prev.filter((t) => t.id !== taskId));
+    void deleteOfficeTask(taskId);
   }, []);
 
   const handleTriggerTeamChat = useCallback(() => {
@@ -929,6 +1026,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
           lowQuality={settings.lowQuality}
           resetCameraSignal={resetCameraSignal}
           colleaguePair={colleaguePair}
+          paused={historyOpen || tasksOpen || agentsAdminOpen || settingsOpen || analyticsOpen}
           onSelectEmployee={(id) => callEmployee(id, true, false)}
           onActivityChange={handleActivityChange}
           onPostureChange={handlePostureChange}
@@ -1072,6 +1170,11 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         messages={messages}
         colleagueLogs={colleagueLogs}
         sending={sendingAi}
+        hasMore={messagesHasMore}
+        loadingMore={loadingEarlierMessages}
+        onLoadEarlier={(empId) => {
+          void handleLoadEarlierMessages(empId);
+        }}
         onSelectEmployee={(id) => setActiveEmployeeId(id)}
         onSendMessage={(empId, text) => {
           void handleSendToEmployee(empId, text, 'text');
@@ -1082,10 +1185,15 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         }}
         onTriggerTeamChat={handleTriggerTeamChat}
         onClearEmployeeHistory={(empId) => {
+          const emp = employees.find((e) => e.id === empId);
           setMessages((prev) => prev.filter((m) => m.employeeId !== empId));
+          if (emp?.personaId) {
+            void clearAgentChatMessages(emp.personaId);
+          }
           onNotify?.('info', 'Suhbat tarixi tozalandi.');
         }}
         onClose={() => {
+          historyLoadAbortRef.current?.abort();
           setHistoryOpen(false);
           setActiveDock('chat');
         }}
@@ -1109,6 +1217,12 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         employees={employees}
         onSaveEmployee={(updated) => {
           setEmployees((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
+          void updateVirtualOfficeAgent(updated.personaId || updated.id, {
+            name: updated.name,
+            role: updated.role,
+            systemPrompt: updated.systemPrompt,
+            statusLabel: updated.statusLabel,
+          });
           onNotify?.('success', `${updated.name} ma’lumotlari saqlandi.`);
         }}
         onAddEmployee={(created) => {

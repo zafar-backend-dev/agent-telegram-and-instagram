@@ -47,6 +47,9 @@ export const MANAGED_TABLES = [
   'reaction_memory',
   'app_logs',
   'agent_chat_messages',
+  'user_agents',
+  'agent_memory',
+  'user_tasks',
 ] as const;
 
 export function resolveShouldUseSsl(
@@ -488,6 +491,44 @@ export async function ensureDatabaseSchemaOnPool(pool: Pool): Promise<void> {
       "created_at" timestamp DEFAULT now() NOT NULL
     )`,
     `CREATE UNIQUE INDEX IF NOT EXISTS "agent_chat_messages_user_ext_idx" ON "public"."agent_chat_messages" ("user_id", "external_id")`,
+    `ALTER TABLE "public"."conversations" ADD COLUMN IF NOT EXISTS "agent_id" text`,
+    `ALTER TABLE "public"."conversations" ADD COLUMN IF NOT EXISTS "started_at" timestamptz DEFAULT now()`,
+    `ALTER TABLE "public"."conversations" ADD COLUMN IF NOT EXISTS "last_message_at" timestamptz`,
+    `CREATE TABLE IF NOT EXISTS "public"."user_agents" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "agent_id" text NOT NULL,
+      "name" text NOT NULL,
+      "role" text NOT NULL,
+      "system_prompt" text DEFAULT '' NOT NULL,
+      "status_kind" text DEFAULT 'passive' NOT NULL,
+      "status_label" text DEFAULT 'Passiv' NOT NULL,
+      "posture" text DEFAULT 'sit' NOT NULL,
+      "updated_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "user_agents_user_agent_idx" ON "public"."user_agents" ("user_id", "agent_id")`,
+    `CREATE TABLE IF NOT EXISTS "public"."agent_memory" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "agent_id" text NOT NULL,
+      "key" text NOT NULL,
+      "value" text DEFAULT '' NOT NULL,
+      "updated_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "agent_memory_user_agent_key_idx" ON "public"."agent_memory" ("user_id", "agent_id", "key")`,
+    `CREATE TABLE IF NOT EXISTS "public"."user_tasks" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,
+      "external_id" text NOT NULL,
+      "agent_id" text DEFAULT 'commander' NOT NULL,
+      "title" text NOT NULL,
+      "status" text DEFAULT 'pending' NOT NULL,
+      "priority" text DEFAULT 'normal' NOT NULL,
+      "due_label" text DEFAULT 'Bugun' NOT NULL,
+      "created_at" timestamptz DEFAULT now() NOT NULL,
+      "updated_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "user_tasks_user_ext_idx" ON "public"."user_tasks" ("user_id", "external_id")`,
   ];
 
   for (const sql of statements) {
@@ -496,6 +537,35 @@ export async function ensureDatabaseSchemaOnPool(pool: Pool): Promise<void> {
   for (const t of MANAGED_TABLES) {
     await pool.query(`ALTER TABLE "public"."${t}" ENABLE ROW LEVEL SECURITY`);
   }
+}
+
+let schemaReadyPromise: Promise<boolean> | null = null;
+
+/**
+ * Idempotently applies all missing tables/columns (including Virtual Office
+ * multi-user tables and new nullable columns on conversations) once per process.
+ */
+export async function ensureDatabaseSchemaReady(): Promise<boolean> {
+  if (!isDatabaseConfigured) return false;
+  if (schemaReadyPromise) return schemaReadyPromise;
+  schemaReadyPromise = (async () => {
+    const pool = createPool();
+    if (!pool) return false;
+    try {
+      await ensureDatabaseSchemaOnPool(pool);
+      console.log('[DB] Schema verified and up to date.');
+      return true;
+    } catch (err) {
+      console.error(
+        '[DB] Auto-migration failed:',
+        err instanceof Error ? err.message : err
+      );
+      // Allow retry on next request/boot
+      schemaReadyPromise = null;
+      return false;
+    }
+  })();
+  return schemaReadyPromise;
 }
 
 

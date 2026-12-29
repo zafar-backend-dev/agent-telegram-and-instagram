@@ -354,6 +354,7 @@ export interface AgentChatSnapshot {
 
 export interface AgentChatMessage {
   id: string;
+  cursorId?: number;
   role: 'user' | 'assistant';
   text: string;
   timestamp: string;
@@ -364,6 +365,12 @@ export interface AgentChatMessage {
   latencyMs?: number;
   skippedAttempts?: AgentSkippedAttempt[];
   isError?: boolean;
+}
+
+export interface AgentChatMessagesPage {
+  messages: AgentChatMessage[];
+  hasMore: boolean;
+  nextCursor: number | null;
 }
 
 export interface AgentChatResponseData {
@@ -415,7 +422,7 @@ export interface DatabaseConfigPublic {
 }
 
 export type IntegrationPlatform = 'telegram' | 'instagram' | 'youtube';
-export type TelegramIntegrationMode = 'bot_token' | 'session';
+export type TelegramIntegrationMode = 'session';
 
 export interface UserIntegrationItem {
   platform: IntegrationPlatform;
@@ -434,4 +441,100 @@ export interface UserIntegrationsMap {
   telegram: UserIntegrationItem;
   instagram: UserIntegrationItem;
   youtube: UserIntegrationItem;
+}
+
+export type OfficeEmployeeSlug = 'javlon' | 'madina' | 'sardor' | 'aziz';
+
+export type UserAgentStatusKind =
+  | 'passive'
+  | 'listening'
+  | 'speaking'
+  | 'computer'
+  | 'waiting'
+  | 'working';
+
+export interface UserAgentRecord {
+  agentId: AgentPersonaId;
+  employeeId: OfficeEmployeeSlug;
+  name: string;
+  role: string;
+  systemPrompt: string;
+  statusKind: UserAgentStatusKind;
+  statusLabel: string;
+  posture: 'sit' | 'stand';
+  updatedAt: string;
+}
+
+export interface AgentMemoryRecord {
+  agentId: AgentPersonaId;
+  employeeId: OfficeEmployeeSlug;
+  key: string;
+  value: string;
+  updatedAt: string;
+}
+
+export type UserTaskStatus = 'pending' | 'in_progress' | 'done';
+export type UserTaskPriority = 'low' | 'normal' | 'high';
+
+export interface UserTaskRecord {
+  id: string;
+  agentId: AgentPersonaId;
+  employeeId: OfficeEmployeeSlug;
+  title: string;
+  status: UserTaskStatus;
+  priority: UserTaskPriority;
+  dueLabel: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentConversationSession {
+  id: string;
+  agentId: AgentPersonaId;
+  employeeId: OfficeEmployeeSlug;
+  title: string;
+  messageCount: number;
+  summary: string;
+  startedAt: string;
+  lastMessageAt: string | null;
+}
+
+export interface VirtualOfficeBootstrap {
+  agents: UserAgentRecord[];
+  messages: AgentChatMessage[];
+  messagesHasMore?: boolean;
+  messagesNextCursor?: number | null;
+  memory: AgentMemoryRecord[];
+  tasks: UserTaskRecord[];
+  conversations: AgentConversationSession[];
+}
+
+export interface GeminiPoolHealthReport {
+  total: number;
+  active: number;
+  cooldown: number;
+  exhausted: number;
+  cursor: number;
+  keys: Array<{
+    label: string;
+    keyMask: string;
+    source: 'ai_settings' | 'gemini_api_keys' | 'env';
+    state: 'active' | 'cooldown' | 'exhausted';
+    cooldownRemainingSec: number;
+    successCount: number;
+    errorCount: number;
+    lastError: string;
+    lastUsedAt: string | null;
+  }>;
+}
+
+export interface AdminVirtualOfficeUserSummary {
+  uid: string;
+  email: string;
+  displayName: string;
+  agentsCount: number;
+  messagesCount: number;
+  memoriesCount: number;
+  tasksCount: number;
+  lastActiveAt: string | null;
 }

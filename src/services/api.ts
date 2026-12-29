@@ -380,8 +380,6 @@ export async function testAiFailover(payload: {
 
 export async function telegramSendCode(payload: {
   phone: string;
-  apiId?: string;
-  apiHash?: string;
 }): Promise<{
   ok: boolean;
   authSessionId?: string;
@@ -389,12 +387,26 @@ export async function telegramSendCode(payload: {
   message?: string;
   config?: PublicServerConfig;
 }> {
-  const res = await apiFetch('/api/telegram/send-code', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return res.json();
+  try {
+    const res = await apiFetch('/api/telegram/send-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: payload.phone }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      return {
+        ok: false,
+        message: data?.message || 'Telegram serveriga ulanib bo‘lmadi.',
+      };
+    }
+    return data;
+  } catch {
+    return {
+      ok: false,
+      message: 'Telegram serveriga ulanib bo‘lmadi. Internet aloqasini tekshiring.',
+    };
+  }
 }
 
 export async function telegramVerifyCode(payload: {
@@ -407,13 +419,28 @@ export async function telegramVerifyCode(payload: {
   message?: string;
   account?: { fullName: string; firstName: string; lastName: string; username: string; phoneMasked: string };
   config?: PublicServerConfig;
+  integrations?: import('../types').UserIntegrationsMap;
 }> {
-  const res = await apiFetch('/api/telegram/verify-code', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return res.json();
+  try {
+    const res = await apiFetch('/api/telegram/verify-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      return {
+        ok: false,
+        message: data?.message || 'Tasdiqlash kodi noto‘g‘ri.',
+      };
+    }
+    return data;
+  } catch {
+    return {
+      ok: false,
+      message: 'Telegram serveriga ulanib bo‘lmadi. Qayta urinib ko‘ring.',
+    };
+  }
 }
 
 export async function telegramVerifyPassword(payload: {
@@ -424,38 +451,85 @@ export async function telegramVerifyPassword(payload: {
   message?: string;
   account?: { fullName: string; firstName: string; lastName: string; username: string; phoneMasked: string };
   config?: PublicServerConfig;
+  integrations?: import('../types').UserIntegrationsMap;
 }> {
-  const res = await apiFetch('/api/telegram/verify-password', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return res.json();
+  try {
+    const res = await apiFetch('/api/telegram/verify-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      return {
+        ok: false,
+        message: data?.message || 'Ikki bosqichli parol noto‘g‘ri.',
+      };
+    }
+    return data;
+  } catch {
+    return {
+      ok: false,
+      message: 'Telegram serveriga ulanib bo‘lmadi. Qayta urinib ko‘ring.',
+    };
+  }
 }
 
 export async function telegramConnectSession(payload: {
   sessionString: string;
-  apiId?: string;
-  apiHash?: string;
 }): Promise<{
   ok: boolean;
   message?: string;
   account?: { fullName: string; firstName: string; lastName: string; username: string; phoneMasked: string };
   config?: PublicServerConfig;
+  integrations?: import('../types').UserIntegrationsMap;
 }> {
-  const res = await apiFetch('/api/telegram/connect-session', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return res.json();
+  try {
+    const res = await apiFetch('/api/telegram/connect-session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionString: payload.sessionString }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      return {
+        ok: false,
+        message: data?.message || 'Telegram sessiyasini ulab bo‘lmadi.',
+      };
+    }
+    return data;
+  } catch {
+    return {
+      ok: false,
+      message: 'Telegram serveriga ulanib bo‘lmadi. Qayta urinib ko‘ring.',
+    };
+  }
 }
 
 export async function telegramControl(
   action: 'start' | 'stop' | 'disconnect'
-): Promise<{ ok: boolean; message?: string; config?: PublicServerConfig }> {
-  const res = await apiFetch(`/api/telegram/${action}`, { method: 'POST' });
-  return res.json();
+): Promise<{
+  ok: boolean;
+  message?: string;
+  config?: PublicServerConfig;
+  integrations?: import('../types').UserIntegrationsMap;
+}> {
+  try {
+    const res = await apiFetch(`/api/telegram/${action}`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      return {
+        ok: false,
+        message: data?.message || 'Amalni bajarib bo‘lmadi.',
+      };
+    }
+    return data;
+  } catch {
+    return {
+      ok: false,
+      message: 'Telegram serveriga ulanib bo‘lmadi.',
+    };
+  }
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {
@@ -937,25 +1011,53 @@ export async function saveUiPrefs(patch: {
 }
 
 export async function fetchAgentChatMessages(
-  agentId?: import('../types').AgentPersonaId
+  agentIdOrOptions?:
+    | import('../types').AgentPersonaId
+    | {
+        agentId?: import('../types').AgentPersonaId;
+        limit?: number;
+        beforeId?: number | null;
+        signal?: AbortSignal;
+      }
 ): Promise<{
   ok: boolean;
   messages: import('../types').AgentChatMessage[];
+  hasMore: boolean;
+  nextCursor: number | null;
 }> {
   try {
-    const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
-    const res = await apiFetch(`/api/agent-chat/messages${query}`, { method: 'GET' });
-    if (!res.ok) return { ok: false, messages: [] };
+    const opts =
+      typeof agentIdOrOptions === 'string'
+        ? { agentId: agentIdOrOptions }
+        : agentIdOrOptions ?? {};
+    const params = new URLSearchParams();
+    if (opts.agentId) params.set('agentId', opts.agentId);
+    if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) {
+      params.set('limit', String(Math.max(1, Math.min(100, Math.floor(opts.limit)))));
+    }
+    if (typeof opts.beforeId === 'number' && Number.isFinite(opts.beforeId) && opts.beforeId > 0) {
+      params.set('beforeId', String(Math.floor(opts.beforeId)));
+    }
+    const qs = params.toString();
+    const res = await apiFetch(`/api/agent-chat/messages${qs ? `?${qs}` : ''}`, {
+      method: 'GET',
+      signal: opts.signal,
+    });
+    if (!res.ok) return { ok: false, messages: [], hasMore: false, nextCursor: null };
     const data = (await res.json()) as {
       ok?: boolean;
       messages?: import('../types').AgentChatMessage[];
+      hasMore?: boolean;
+      nextCursor?: number | null;
     };
     return {
       ok: Boolean(data?.ok !== false),
       messages: Array.isArray(data?.messages) ? data.messages : [],
+      hasMore: Boolean(data?.hasMore),
+      nextCursor: typeof data?.nextCursor === 'number' ? data.nextCursor : null,
     };
   } catch {
-    return { ok: false, messages: [] };
+    return { ok: false, messages: [], hasMore: false, nextCursor: null };
   }
 }
 
@@ -1088,11 +1190,8 @@ export async function fetchUserIntegrations(): Promise<{
 
 export async function saveUserTelegramIntegration(payload: {
   action?: 'connect' | 'disconnect' | 'start' | 'stop';
-  mode?: 'bot_token' | 'session';
-  botToken?: string;
+  mode?: 'session';
   sessionString?: string;
-  apiId?: string;
-  apiHash?: string;
 }): Promise<{
   ok: boolean;
   message?: string;
@@ -1117,4 +1216,205 @@ export async function saveUserTelegramIntegration(payload: {
     return { ok: false, message: 'Serverga ulanib bo‘lmadi.' };
   }
 }
+
+export async function fetchVirtualOfficeBootstrap(): Promise<{
+  ok: boolean;
+  message?: string;
+  data?: import('../types').VirtualOfficeBootstrap;
+}> {
+  try {
+    const res = await apiFetch('/api/office/bootstrap', { method: 'GET' });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      data?: import('../types').VirtualOfficeBootstrap;
+    };
+    if (!res.ok || data.ok === false) {
+      return { ok: false, message: data.message || 'Virtual ofis ma’lumotlarini yuklab bo‘lmadi.' };
+    }
+    return { ok: true, data: data.data };
+  } catch {
+    return { ok: false, message: 'Serverga ulanib bo‘lmadi.' };
+  }
+}
+
+export async function updateVirtualOfficeAgent(
+  agentId: string,
+  patch: {
+    statusKind?: import('../types').UserAgentStatusKind;
+    statusLabel?: string;
+    posture?: 'sit' | 'stand';
+    systemPrompt?: string;
+    name?: string;
+    role?: string;
+  }
+): Promise<{
+  ok: boolean;
+  data?: import('../types').UserAgentRecord;
+}> {
+  try {
+    const res = await apiFetch(`/api/office/agents/${encodeURIComponent(agentId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      data?: import('../types').UserAgentRecord;
+    };
+    if (!res.ok || data.ok === false) return { ok: false };
+    return { ok: true, data: data.data };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function fetchOfficeTasks(agentId?: string): Promise<{
+  ok: boolean;
+  tasks: import('../types').UserTaskRecord[];
+}> {
+  try {
+    const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
+    const res = await apiFetch(`/api/tasks${query}`, { method: 'GET' });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      data?: { tasks?: import('../types').UserTaskRecord[] };
+    };
+    if (!res.ok || data.ok === false) return { ok: false, tasks: [] };
+    return { ok: true, tasks: Array.isArray(data.data?.tasks) ? data.data!.tasks : [] };
+  } catch {
+    return { ok: false, tasks: [] };
+  }
+}
+
+export async function createOfficeTask(payload: {
+  id?: string;
+  agentId?: string;
+  employeeId?: string;
+  title: string;
+  status?: import('../types').UserTaskStatus;
+  priority?: import('../types').UserTaskPriority;
+  dueLabel?: string;
+}): Promise<{
+  ok: boolean;
+  message?: string;
+  data?: import('../types').UserTaskRecord;
+}> {
+  try {
+    const res = await apiFetch('/api/tasks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      data?: import('../types').UserTaskRecord;
+    };
+    if (!res.ok || data.ok === false) {
+      return { ok: false, message: data.message || 'Vazifani saqlab bo‘lmadi.' };
+    }
+    return { ok: true, data: data.data };
+  } catch {
+    return { ok: false, message: 'Serverga ulanib bo‘lmadi.' };
+  }
+}
+
+export async function updateOfficeTask(
+  taskId: string,
+  patch: {
+    agentId?: string;
+    employeeId?: string;
+    title?: string;
+    status?: import('../types').UserTaskStatus;
+    priority?: import('../types').UserTaskPriority;
+    dueLabel?: string;
+  }
+): Promise<{
+  ok: boolean;
+  data?: import('../types').UserTaskRecord;
+}> {
+  try {
+    const res = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      data?: import('../types').UserTaskRecord;
+    };
+    if (!res.ok || data.ok === false) return { ok: false };
+    return { ok: true, data: data.data };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function deleteOfficeTask(taskId: string): Promise<boolean> {
+  try {
+    const res = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'DELETE',
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchAgentMemory(agentId?: string): Promise<{
+  ok: boolean;
+  memory: import('../types').AgentMemoryRecord[];
+}> {
+  try {
+    const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
+    const res = await apiFetch(`/api/office/memory${query}`, { method: 'GET' });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      data?: { memory?: import('../types').AgentMemoryRecord[] };
+    };
+    if (!res.ok || data.ok === false) return { ok: false, memory: [] };
+    return { ok: true, memory: Array.isArray(data.data?.memory) ? data.data!.memory : [] };
+  } catch {
+    return { ok: false, memory: [] };
+  }
+}
+
+export async function upsertAgentMemoryApi(payload: {
+  agentId: string;
+  key: string;
+  value: string;
+}): Promise<{
+  ok: boolean;
+  data?: import('../types').AgentMemoryRecord;
+}> {
+  try {
+    const res = await apiFetch('/api/office/memory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      data?: import('../types').AgentMemoryRecord;
+    };
+    if (!res.ok || data.ok === false) return { ok: false };
+    return { ok: true, data: data.data };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function deleteAgentMemoryApi(agentId: string, key: string): Promise<boolean> {
+  try {
+    const res = await apiFetch(
+      `/api/office/memory?agentId=${encodeURIComponent(agentId)}&key=${encodeURIComponent(key)}`,
+      { method: 'DELETE' }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 

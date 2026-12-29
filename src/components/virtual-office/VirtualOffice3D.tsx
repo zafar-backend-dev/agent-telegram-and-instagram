@@ -47,6 +47,7 @@ export interface VirtualOffice3DProps {
   onSelectEmployee: (employeeId: string) => void;
   onActivityChange?: (employeeId: string, activity: EmployeeActivity) => void;
   onPostureChange?: (employeeId: string, posture: EmployeePosture) => void;
+  paused?: boolean;
 }
 
 type CameraMode = 'fps' | 'orbit';
@@ -89,7 +90,7 @@ function switchRigClip(rig: CharacterRig, target: 'idle' | 'walk'): void {
   }
 }
 
-export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
+const VirtualOffice3DInner: React.FC<VirtualOffice3DProps> = ({
   employees,
   activeEmployeeId,
   employeePostures,
@@ -104,11 +105,14 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
   onSelectEmployee,
   onActivityChange,
   onPostureChange,
+  paused = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [webglError, setWebglError] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraMode>('fps');
   const [loadProgress, setLoadProgress] = useState({ loaded: 0, total: employees.length });
+  const pausedRef = useRef(paused);
+  const loopControlRef = useRef<{ syncPause: () => void } | null>(null);
 
   const propsRef = useRef({
     activeEmployeeId,
@@ -140,6 +144,12 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     onActivityChange,
     onPostureChange,
   };
+
+  pausedRef.current = paused;
+  useEffect(() => {
+    pausedRef.current = paused;
+    loopControlRef.current?.syncPause();
+  }, [paused]);
 
   const EYE_HEIGHT = 1.56;
   const DEFAULT_POS = useRef(new THREE.Vector3(0.35, EYE_HEIGHT, 5.15));
@@ -270,13 +280,25 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     renderer.domElement.style.height = '100%';
     container.appendChild(renderer.domElement);
 
+    let contextLost = false;
+    let isDisposedLocal = false;
+    let stopLoopFn: () => void = () => {};
+    let syncLoopFn: () => void = () => {};
+
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      contextLost = true;
+      stopLoopFn();
       setWebglError(true);
     };
-    const onContextRestored = () => setWebglError(false);
-    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
-    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
+    const onContextRestored = () => {
+      if (isDisposedLocal) return;
+      contextLost = false;
+      setWebglError(false);
+      syncLoopFn();
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored, false);
 
     const maxAnisotropy = perfLow ? 1 : Math.min(renderer.capabilities.getMaxAnisotropy(), 2);
 
@@ -893,11 +915,27 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     const deskObstacles = employees.map((e) => ({ x: e.seatPos[0], z: e.seatPos[2] - 0.52 }));
 
     let rafId = 0;
+    let loopRunning = false;
     let lastRenderAt = 0;
     const clock = new THREE.Clock();
 
+    const shouldPause = () =>
+      disposed || contextLost || pausedRef.current || document.hidden;
+
+    const stopLoop = () => {
+      loopRunning = false;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      renderer.setAnimationLoop(null);
+    };
+
     const animate = () => {
-      if (disposed) return;
+      if (shouldPause()) {
+        stopLoop();
+        return;
+      }
       rafId = requestAnimationFrame(animate);
 
       const nowMs = performance.now();
@@ -1280,12 +1318,44 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
 
       renderer.render(scene, camera);
     };
-    animate();
+
+    const syncLoop = () => {
+      if (shouldPause()) {
+        stopLoop();
+        return;
+      }
+      if (!loopRunning) {
+        loopRunning = true;
+        // Flush accumulated elapsed delta so characters don't jump after pausing
+        clock.getDelta();
+        lastRenderAt = 0;
+        rafId = requestAnimationFrame(animate);
+      }
+    };
+
+    stopLoopFn = stopLoop;
+    syncLoopFn = syncLoop;
+    loopControlRef.current = { syncPause: syncLoop };
+
+    const onVisibilityChange = () => {
+      syncLoop();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    // Render one initial frame even if paused so canvas is never blank on entry
+    if (shouldPause() && !contextLost) {
+      renderer.render(scene, camera);
+    } else {
+      syncLoop();
+    }
 
     return () => {
       disposed = true;
-      cancelAnimationFrame(rafId);
+      isDisposedLocal = true;
+      loopControlRef.current = null;
+      stopLoop();
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       ro.disconnect();
       orbit.dispose();
       orbitRef.current = null;
@@ -1299,7 +1369,60 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
 
-      rigsMap.forEach((rig) => rig.modelDispose?.());
+      // Detach cached shared character instances before traversing scene disposal
+      // so shared CPU-side templates stay intact for smooth re-entry while mixers stop cleanly.
+      rigsMap.forEach((rig) => {
+        if (rig.modelRoot?.parent) {
+          rig.modelRoot.parent.remove(rig.modelRoot);
+        }
+        rig.modelDispose?.();
+      });
+      rigsMap.clear();
+
+      // Traverse scene to dispose all scene-owned geometries, materials, and textures
+      const geometries = new Set<THREE.BufferGeometry>();
+      const materials = new Set<THREE.Material>();
+      const textures = new Set<THREE.Texture>();
+      const TEX_PROPS = [
+        'map',
+        'normalMap',
+        'roughnessMap',
+        'metalnessMap',
+        'emissiveMap',
+        'bumpMap',
+        'alphaMap',
+        'aoMap',
+        'lightMap',
+        'displacementMap',
+        'specularMap',
+        'envMap',
+      ] as const;
+
+      scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.geometry && typeof mesh.geometry.dispose === 'function') {
+          geometries.add(mesh.geometry);
+        }
+        const mat = mesh.material;
+        if (Array.isArray(mat)) {
+          mat.forEach((m) => m && materials.add(m));
+        } else if (mat) {
+          materials.add(mat);
+        }
+      });
+
+      materials.forEach((mat) => {
+        const rec = mat as unknown as Record<string, unknown>;
+        for (const prop of TEX_PROPS) {
+          const val = rec[prop];
+          if (val && typeof (val as THREE.Texture).dispose === 'function') {
+            textures.add(val as THREE.Texture);
+          }
+        }
+        mat.dispose();
+      });
+      geometries.forEach((geo) => geo.dispose());
+      textures.forEach((tx) => tx.dispose());
 
       shaftGeo.dispose();
       shaftMat.dispose();
@@ -1324,7 +1447,15 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
       Object.values(sharedMaps).forEach((tx) => tx.dispose());
       Object.values(screenTextures).forEach((tx) => tx.dispose());
       sunsetEnv?.dispose();
-      renderer.dispose();
+      scene.environment = null;
+      scene.clear();
+
+      try {
+        renderer.dispose();
+        renderer.forceContextLoss();
+      } catch {
+        // Ignore if browser already released the WebGL context
+      }
     };
   }, [employeeSignature, lowQuality]);
 
@@ -1404,3 +1535,5 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     </div>
   );
 };
+
+export const VirtualOffice3D = React.memo(VirtualOffice3DInner);

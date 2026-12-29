@@ -13,7 +13,7 @@ import {
   getDashboardStateForUser,
   getFullReportForUser,
   getOrCreateUser,
-  listAgentChatMessagesForUser,
+  listAgentChatMessagesPageForUser,
   saveGroupsForUser,
   saveMediaForUser,
   saveProfileForUser,
@@ -22,10 +22,17 @@ import {
   toggleBotStatusForUser,
 } from '../db/agentStore.ts';
 import {
+  appendDiagnosticLog,
   buildEnhancedPublicConfig,
   getDecryptedSecretsForUser,
+  listAdminAppLogs,
 } from '../db/agentSecrets.ts';
-import { getGlobalSettingsForAdminApi } from '../db/globalSettings.ts';
+import {
+  getGlobalSettingsForAdminApi,
+  registerGlobalSettingsLogger,
+} from '../db/globalSettings.ts';
+
+registerGlobalSettingsLogger(appendDiagnosticLog);
 import {
   disconnectUserTelegramIntegration,
   getUserTelegramIntegrationDecrypted,
@@ -33,9 +40,28 @@ import {
   upsertUserTelegramIntegration,
 } from '../db/userIntegrations.ts';
 import {
+  createUserTask,
+  deleteAgentMemory,
+  deleteUserTask,
+  extractRememberedFactFromMessage,
+  getAdminUserVirtualOfficeDetail,
+  getAdminVirtualOfficeOverview,
+  getUserAgent,
+  listAgentConversations,
+  listAgentMemory,
+  listUserAgents,
+  listUserTasks,
+  normalizeAgentPersonaId,
+  touchAgentConversation,
+  updateUserAgent,
+  updateUserTask,
+  upsertAgentMemory,
+} from '../db/virtualOfficeStore.ts';
+import {
   generateAiReplyWithFailover,
   streamAiReplyWithFailover,
 } from './aiRouter.ts';
+import { getGeminiPoolHealthSummary } from './geminiKeyPool.ts';
 import {
   ALLOWED_TTS_VOICES,
   planUzbekSpeech,
@@ -58,12 +84,6 @@ import {
   verifyTelegramLoginCode,
   verifyTelegramLoginPassword,
 } from './telegramAgent.ts';
-import {
-  isTelegramBotWorkerOnline,
-  startTelegramBotWorker,
-  stopTelegramBotWorker,
-  verifyTelegramBotToken,
-} from './telegramBotWorker.ts';
 import { isLocalBackendAllowed } from './urlSafety.ts';
 import { AVATAR_GALLERY } from '../data/defaults.ts';
 import type {
@@ -204,7 +224,7 @@ export function createApiApp(): express.Express {
   app.get('/api/config', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { userId, uid } = await resolveAuthUser(req);
-      const online = isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid);
+      const online = isUserbotOnline(userId);
       const cfg = await buildEnhancedPublicConfig(userId, online);
       res.json(cfg);
     } catch (error) {
@@ -215,8 +235,75 @@ export function createApiApp(): express.Express {
   // --- Read-Only Global Settings Endpoint (External Admin Panel; requires ADMIN_API_TOKEN) ---
   app.get('/api/settings', requireAdminToken, async (_req: Request, res: Response) => {
     try {
-      const settings = await getGlobalSettingsForAdminApi();
-      res.json({ ok: true, readOnly: true, settings });
+      const [settings, geminiPoolHealth] = await Promise.all([
+        getGlobalSettingsForAdminApi(),
+        getGeminiPoolHealthSummary(),
+      ]);
+      res.json({ ok: true, readOnly: true, settings, geminiPoolHealth });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  // --- Admin Gemini Pool Live Health (active / cooldown / exhausted; masked keys only) ---
+  app.get('/api/admin/gemini-pool', requireAdminToken, async (_req: Request, res: Response) => {
+    try {
+      const health = await getGeminiPoolHealthSummary();
+      res.json({ ok: true, data: health });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  // --- Admin Full Diagnostic Logs from public.app_logs (secret-redacted, cursor-paginated) ---
+  app.get('/api/admin/logs', requireAdminToken, async (req: Request, res: Response) => {
+    try {
+      const rawLimit = Number(req.query.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(250, Math.floor(rawLimit)) : 100;
+      const rawUserId = Number(req.query.userId);
+      const userId = Number.isFinite(rawUserId) && rawUserId > 0 ? Math.floor(rawUserId) : null;
+      const rawBefore = Number(req.query.beforeId);
+      const beforeId = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
+      const level = typeof req.query.level === 'string' ? req.query.level : '';
+      const moduleName = typeof req.query.module === 'string' ? req.query.module : '';
+      const search = typeof req.query.search === 'string' ? req.query.search : '';
+      const page = await listAdminAppLogs({
+        limit,
+        level,
+        module: moduleName,
+        userId,
+        search,
+        beforeId,
+      });
+      res.json({ ok: true, logs: page.logs, hasMore: page.hasMore, nextCursor: page.nextCursor });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  // --- Admin Read-Only Virtual Office Multi-User Overview ---
+  app.get('/api/admin/virtual-office/users', requireAdminToken, async (_req: Request, res: Response) => {
+    try {
+      const usersList = await getAdminVirtualOfficeOverview();
+      res.json({ ok: true, users: usersList });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.get('/api/admin/virtual-office/users/:uid', requireAdminToken, async (req: Request, res: Response) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      if (!targetUid || targetUid.length > 128) {
+        res.status(400).json({ ok: false, message: 'Noto‘g‘ri foydalanuvchi ID.' });
+        return;
+      }
+      const detail = await getAdminUserVirtualOfficeDetail(targetUid);
+      if (!detail) {
+        res.status(404).json({ ok: false, message: 'Foydalanuvchi topilmadi.' });
+        return;
+      }
+      res.json({ ok: true, data: detail });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -226,8 +313,24 @@ export function createApiApp(): express.Express {
   app.get('/api/user-integrations/me', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { userId, uid } = await resolveAuthUser(req);
-      const runtimeOnline = isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid);
+      const runtimeOnline = isUserbotOnline(userId);
       const integrations = await listUserIntegrationsPublic(uid, runtimeOnline);
+      if (!integrations.telegram.connected) {
+        const secrets = await getDecryptedSecretsForUser(userId, uid).catch(() => null);
+        if (secrets?.telegramConnected && secrets.telegramSession) {
+          integrations.telegram = {
+            platform: 'telegram',
+            status: 'connected',
+            connected: true,
+            mode: 'session',
+            accountName: secrets.telegramAccountName || 'Telegram akkaunt',
+            username: secrets.telegramUsername || '',
+            phoneMasked: secrets.telegramPhoneMasked || '',
+            runtimeOnline,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      }
       res.json({ ok: true, integrations });
     } catch (error) {
       sendDbError(res, error);
@@ -254,7 +357,6 @@ export function createApiApp(): express.Express {
         typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'connect';
 
       if (action === 'disconnect') {
-        stopTelegramBotWorker(uid);
         await disconnectTelegramAccount(userId).catch(() => {});
         await disconnectUserTelegramIntegration(uid);
         const integrations = await listUserIntegrationsPublic(uid, false);
@@ -263,7 +365,6 @@ export function createApiApp(): express.Express {
       }
 
       if (action === 'stop') {
-        stopTelegramBotWorker(uid);
         await stopUserbot(userId).catch(() => {});
         const integrations = await listUserIntegrationsPublic(uid, false);
         res.json({ ok: true, message: 'Javlon Telegramda to‘xtatildi.', integrations });
@@ -275,102 +376,34 @@ export function createApiApp(): express.Express {
         if (!stored || stored.status !== 'connected') {
           res.status(400).json({
             ok: false,
-            message: 'Avval Telegram bot tokeni yoki sessiyasini ulang.',
+            message: 'Avval Telegram akkauntingizni ulang.',
           });
           return;
         }
-        if (stored.mode === 'bot_token' && stored.botToken) {
-          const check = await verifyTelegramBotToken(stored.botToken);
-          if (!check.ok) {
-            res.status(400).json({ ok: false, message: check.message });
-            return;
-          }
-          await stopUserbot(userId).catch(() => {});
-          await startTelegramBotWorker({
-            uid,
-            botToken: stored.botToken,
-            botId: check.id,
-            botUsername: check.username,
-            botName: check.firstName,
-          });
-        } else {
-          stopTelegramBotWorker(uid);
-          const started = await startUserbot(userId, uid);
-          if (!started.ok) {
-            res.status(400).json({ ok: false, message: started.message });
-            return;
-          }
+        const started = await startUserbot(userId, uid);
+        if (!started.ok) {
+          res.status(400).json({ ok: false, message: started.message });
+          return;
         }
         const integrations = await listUserIntegrationsPublic(
           uid,
-          isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid)
+          isUserbotOnline(userId)
         );
         res.json({ ok: true, message: 'Javlon Telegramda ishga tushirildi.', integrations });
         return;
       }
 
-      const mode =
-        typeof body.mode === 'string' && body.mode.trim() === 'session'
-          ? 'session'
-          : 'bot_token';
-
-      if (mode === 'bot_token') {
-        const botToken = typeof body.botToken === 'string' ? body.botToken.trim() : '';
-        if (!botToken) {
-          res.status(400).json({ ok: false, message: 'Telegram bot tokenini kiriting.' });
-          return;
-        }
-        const check = await verifyTelegramBotToken(botToken);
-        if (!check.ok) {
-          res.status(400).json({ ok: false, message: check.message });
-          return;
-        }
-        await stopUserbot(userId).catch(() => {});
-        await upsertUserTelegramIntegration({
-          uid,
-          credentials: { mode: 'bot_token', botToken },
-          accountName: check.firstName,
-          username: check.username,
-        });
-        await startTelegramBotWorker({
-          uid,
-          botToken,
-          botId: check.id,
-          botUsername: check.username,
-          botName: check.firstName,
-        });
-        const integrations = await listUserIntegrationsPublic(uid, true);
-        res.json({
-          ok: true,
-          message: `Telegram bot (${check.username || check.firstName}) ulandi. Javlon endi xabarlarga javob beradi.`,
-          integrations,
-        });
-        return;
-      }
-
       const sessionString =
         typeof body.sessionString === 'string' ? body.sessionString.trim() : '';
-      const apiId = typeof body.apiId === 'string' ? body.apiId.trim() : undefined;
-      const apiHash = typeof body.apiHash === 'string' ? body.apiHash.trim() : undefined;
       if (!sessionString) {
-        res.status(400).json({ ok: false, message: 'Telegram StringSession matnini kiriting.' });
-        return;
-      }
-      if (apiId && !/^\d{4,12}$/.test(apiId)) {
-        res.status(400).json({
-          ok: false,
-          message: 'Telegram API ID faqat raqamlardan iborat bo‘lishi kerak.',
-        });
+        res.status(400).json({ ok: false, message: 'Telegram ulanishi uchun telefon raqamingiz orqali kiring.' });
         return;
       }
 
-      stopTelegramBotWorker(uid);
       const result = await connectWithStringSession({
         userId,
         uid,
         sessionString,
-        apiId,
-        apiHash,
       });
       if (!result.ok) {
         res.status(400).json({ ok: false, message: result.message });
@@ -392,8 +425,6 @@ export function createApiApp(): express.Express {
         credentials: {
           mode: 'session',
           sessionString,
-          apiId: apiId || undefined,
-          apiHash: apiHash || undefined,
         },
         accountName,
         username,
@@ -402,7 +433,7 @@ export function createApiApp(): express.Express {
 
       const integrations = await listUserIntegrationsPublic(
         uid,
-        isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid)
+        isUserbotOnline(userId)
       );
       res.json({
         ok: true,
@@ -414,21 +445,15 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // --- Live Real Telegram MTProto Login & Lifecycle ---
+  // --- Live Real Telegram MTProto Login & Lifecycle (Uses global admin App ID/Hash from ai_settings) ---
   app.post('/api/telegram/send-code', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { userId, uid } = await resolveAuthUser(req);
-      const body = (req.body || {}) as {
-        phone?: string;
-        apiId?: string;
-        apiHash?: string;
-      };
+      const body = (req.body || {}) as { phone?: string };
       const result = await sendTelegramLoginCode({
         userId,
         uid,
         phone: String(body.phone || ''),
-        apiId: typeof body.apiId === 'string' ? body.apiId : undefined,
-        apiHash: typeof body.apiHash === 'string' ? body.apiHash : undefined,
       });
       const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
       res.status(result.ok ? 200 : 400).json({ ...result, config });
@@ -447,8 +472,23 @@ export function createApiApp(): express.Express {
         authSessionId: String(body.authSessionId || ''),
         code: String(body.code || ''),
       });
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.status(result.ok ? 200 : 400).json({ ...result, config });
+      if (result.ok && !result.needs2fa) {
+        const secrets = await getDecryptedSecretsForUser(userId, uid).catch(() => null);
+        await upsertUserTelegramIntegration({
+          uid,
+          credentials: {
+            mode: 'session',
+            sessionString: secrets?.telegramSession || '',
+          },
+          accountName: result.account.fullName,
+          username: result.account.username,
+          phoneMasked: result.account.phoneMasked,
+        }).catch(() => {});
+      }
+      const runtimeOnline = isUserbotOnline(userId);
+      const config = await buildEnhancedPublicConfig(userId, runtimeOnline);
+      const integrations = await listUserIntegrationsPublic(uid, runtimeOnline);
+      res.status(result.ok ? 200 : 400).json({ ...result, config, integrations });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -464,8 +504,23 @@ export function createApiApp(): express.Express {
         authSessionId: String(body.authSessionId || ''),
         password: String(body.password || ''),
       });
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.status(result.ok ? 200 : 400).json({ ...result, config });
+      if (result.ok) {
+        const secrets = await getDecryptedSecretsForUser(userId, uid).catch(() => null);
+        await upsertUserTelegramIntegration({
+          uid,
+          credentials: {
+            mode: 'session',
+            sessionString: secrets?.telegramSession || '',
+          },
+          accountName: result.account.fullName,
+          username: result.account.username,
+          phoneMasked: result.account.phoneMasked,
+        }).catch(() => {});
+      }
+      const runtimeOnline = isUserbotOnline(userId);
+      const config = await buildEnhancedPublicConfig(userId, runtimeOnline);
+      const integrations = await listUserIntegrationsPublic(uid, runtimeOnline);
+      res.status(result.ok ? 200 : 400).json({ ...result, config, integrations });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -474,20 +529,28 @@ export function createApiApp(): express.Express {
   app.post('/api/telegram/connect-session', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { userId, uid } = await resolveAuthUser(req);
-      const body = (req.body || {}) as {
-        sessionString?: string;
-        apiId?: string;
-        apiHash?: string;
-      };
+      const body = (req.body || {}) as { sessionString?: string };
       const result = await connectWithStringSession({
         userId,
         uid,
         sessionString: String(body.sessionString || ''),
-        apiId: typeof body.apiId === 'string' ? body.apiId : undefined,
-        apiHash: typeof body.apiHash === 'string' ? body.apiHash : undefined,
       });
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.status(result.ok ? 200 : 400).json({ ...result, config });
+      if (result.ok) {
+        await upsertUserTelegramIntegration({
+          uid,
+          credentials: {
+            mode: 'session',
+            sessionString: String(body.sessionString || '').trim(),
+          },
+          accountName: result.account.fullName,
+          username: result.account.username,
+          phoneMasked: result.account.phoneMasked,
+        }).catch(() => {});
+      }
+      const runtimeOnline = isUserbotOnline(userId);
+      const config = await buildEnhancedPublicConfig(userId, runtimeOnline);
+      const integrations = await listUserIntegrationsPublic(uid, runtimeOnline);
+      res.status(result.ok ? 200 : 400).json({ ...result, config, integrations });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -497,8 +560,10 @@ export function createApiApp(): express.Express {
     try {
       const { userId, uid } = await resolveAuthUser(req);
       const result = await startUserbot(userId, uid);
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.status(result.ok ? 200 : 400).json({ ...result, config });
+      const runtimeOnline = isUserbotOnline(userId);
+      const config = await buildEnhancedPublicConfig(userId, runtimeOnline);
+      const integrations = await listUserIntegrationsPublic(uid, runtimeOnline);
+      res.status(result.ok ? 200 : 400).json({ ...result, config, integrations });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -506,10 +571,11 @@ export function createApiApp(): express.Express {
 
   app.post('/api/telegram/stop', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
-      const { userId } = await resolveAuthUser(req);
+      const { userId, uid } = await resolveAuthUser(req);
       await stopUserbot(userId);
       const config = await buildEnhancedPublicConfig(userId, false);
-      res.json({ ok: true, config });
+      const integrations = await listUserIntegrationsPublic(uid, false);
+      res.json({ ok: true, config, integrations });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -517,10 +583,12 @@ export function createApiApp(): express.Express {
 
   app.post('/api/telegram/disconnect', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
-      const { userId } = await resolveAuthUser(req);
+      const { userId, uid } = await resolveAuthUser(req);
       await disconnectTelegramAccount(userId);
+      await disconnectUserTelegramIntegration(uid);
       const config = await buildEnhancedPublicConfig(userId, false);
-      res.json({ ok: true, config });
+      const integrations = await listUserIntegrationsPublic(uid, false);
+      res.json({ ok: true, config, integrations });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -926,7 +994,7 @@ export function createApiApp(): express.Express {
       getDashboardStateForUser(params.uid, params.email, params.displayName, params.picture),
       buildEnhancedPublicConfig(
         params.userId,
-        isUserbotOnline(params.userId) || isTelegramBotWorkerOnline(params.uid)
+        isUserbotOnline(params.userId)
       ),
     ]);
 
@@ -1049,8 +1117,18 @@ export function createApiApp(): express.Express {
         rawAgent === 'sentinel'
           ? rawAgent
           : undefined;
-      const messages = await listAgentChatMessagesForUser(userId, 300, agentId);
-      res.json({ ok: true, messages });
+      const rawLimit = Number(req.query.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 40;
+      const rawBefore = Number(req.query.beforeId);
+      const beforeId =
+        Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
+      const page = await listAgentChatMessagesPageForUser(userId, { limit, agentId, beforeId });
+      res.json({
+        ok: true,
+        messages: page.messages,
+        hasMore: page.hasMore,
+        nextCursor: page.nextCursor,
+      });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -1139,48 +1217,75 @@ export function createApiApp(): express.Express {
         : [];
 
       const activeAgent = resolveSpecialistAgent(agentMode, message);
-      const { contextText } = await buildLiveAgentContext({
-        userId,
-        uid,
-        email,
-        displayName,
-        picture,
-      });
+      const [{ contextText }, userAgentRow, agentMemories, userTasksList] = await Promise.all([
+        buildLiveAgentContext({
+          userId,
+          uid,
+          email,
+          displayName,
+          picture,
+        }),
+        getUserAgent(userId, activeAgent),
+        listAgentMemory(userId, activeAgent),
+        listUserTasks(userId),
+      ]);
+
+      const memoryContext = agentMemories
+        .slice(0, 12)
+        .map((m) => `- ${m.key}: ${m.value}`)
+        .join('\n');
+      const dbTasksContext = userTasksList
+        .slice(0, 15)
+        .map((t) => `- [${t.status === 'done' ? 'Bajarildi' : 'Faol'}] (${t.employeeId}) ${t.title} — ${t.dueLabel}`)
+        .join('\n');
 
       const baseSystemPrompt = buildAgentPersonaPrompt(activeAgent, contextText);
       const customEmp = body.customEmployee;
       let systemPrompt = baseSystemPrompt;
-      if (customEmp && typeof customEmp === 'object') {
-        const empName = typeof customEmp.name === 'string' ? customEmp.name.trim().slice(0, 60) : '';
-        const empRole = typeof customEmp.role === 'string' ? customEmp.role.trim().slice(0, 80) : '';
-        const empPrompt =
-          typeof customEmp.systemPrompt === 'string' ? customEmp.systemPrompt.trim().slice(0, 900) : '';
-        const empTasks =
-          typeof customEmp.tasksSummary === 'string' ? customEmp.tasksSummary.trim().slice(0, 900) : '';
-        const empColleagues =
-          typeof customEmp.colleaguesSummary === 'string' ? customEmp.colleaguesSummary.trim().slice(0, 300) : '';
-        const empLang = typeof customEmp.language === 'string' ? customEmp.language.trim().slice(0, 8) : 'uz';
-        const langName =
-          empLang === 'tr' ? 'Turkish' : empLang === 'ru' ? 'Russian' : empLang === 'en' ? 'English' : 'Uzbek (Latin)';
-        if (empName) {
-          systemPrompt = [
-            `SEN HOZIR AGENT AI VIRTUAL OFISIDAGI XODIMSAN:`,
-            `Ism: ${empName}`,
-            empRole ? `Lavozim: ${empRole}` : '',
-            empPrompt ? `Rol ko‘rsatmasi: ${empPrompt}` : '',
-            empColleagues ? `Jamoadoshlar: ${empColleagues}` : '',
-            empTasks ? `Bugungi ofis vazifalari:\n${empTasks}` : '',
-            empLang === 'uz'
-              ? `Til va uslub: faqat sof, adabiy o‘zbek tilida (lotin yozuvida) tabiiy va hurmatli ohangda javob ber ("Labbay, xo‘jayin!", "Albatta, xo‘jayin.", "Xo‘p bo‘ladi.", "Sizning topshirig‘ingizni tushundim.", "Hozir tekshirib chiqaman.", "Hisobot tayyor, xo‘jayin.", "Yana qanday yordam bera olaman?" kabi iboralardan vaziyatga qarab foydalan). Ruscha yoki turkcha so‘zlar va ortiqcha markdown belgilarsiz, ovozli o‘qishga qulay 1-3 ravon jumla yoz.`
-              : `Javob tili: ${langName}. Qisqa, tabiiy, insoniy, ovozli o‘qishga qulay 1-3 jumla yoz (ortiqcha markdown belgilarisiz).`,
-            `\n--- Tizim holati (ma’lumot uchun) ---\n${contextText}`,
-          ]
-            .filter(Boolean)
-            .join('\n');
-        }
-      }
+      const empName =
+        customEmp && typeof customEmp.name === 'string' && customEmp.name.trim()
+          ? customEmp.name.trim().slice(0, 60)
+          : userAgentRow.name;
+      const empRole =
+        customEmp && typeof customEmp.role === 'string' && customEmp.role.trim()
+          ? customEmp.role.trim().slice(0, 80)
+          : userAgentRow.role;
+      const empPrompt =
+        (customEmp && typeof customEmp.systemPrompt === 'string' && customEmp.systemPrompt.trim()
+          ? customEmp.systemPrompt.trim().slice(0, 900)
+          : userAgentRow.systemPrompt) || '';
+      const empColleagues =
+        customEmp && typeof customEmp.colleaguesSummary === 'string'
+          ? customEmp.colleaguesSummary.trim().slice(0, 300)
+          : '';
+      const empLang =
+        customEmp && typeof customEmp.language === 'string'
+          ? customEmp.language.trim().slice(0, 8)
+          : 'uz';
+      const langName =
+        empLang === 'tr' ? 'Turkish' : empLang === 'ru' ? 'Russian' : empLang === 'en' ? 'English' : 'Uzbek (Latin)';
+      const isJavlon = activeAgent === 'commander';
 
-      // Strictly use the rotating Gemini API key pool from Settings for reporting
+      systemPrompt = [
+        `SEN HOZIR AGENT AI VIRTUAL OFISIDAGI FOYDALANUVCHINING SHAXSIY XODIMISAN:`,
+        `Ism: ${empName}`,
+        empRole ? `Lavozim: ${empRole}` : '',
+        empPrompt ? `Rol ko‘rsatmasi: ${empPrompt}` : '',
+        isJavlon
+          ? `Muhim: Telegram xabarlari va akkaunt amallarini ham sen (Javlon) boshqarasan.`
+          : `Muhim: Telegram akkaunt amallari kerak bo‘lsa, foydalanuvchiga buni Javlon bajarishini samimiy eslat.`,
+        empColleagues ? `Jamoadoshlar: ${empColleagues}` : '',
+        memoryContext ? `Ushbu foydalanuvchi haqidagi shaxsiy xotirang (faqat shu foydalanuvchiga tegishli):\n${memoryContext}` : '',
+        dbTasksContext ? `Ushbu foydalanuvchining ofis vazifalari:\n${dbTasksContext}` : '',
+        empLang === 'uz'
+          ? `Til va uslub: faqat sof, adabiy o‘zbek tilida (lotin yozuvida) tabiiy va hurmatli ohangda javob ber. Ruscha yoki turkcha so‘zlar va ortiqcha markdown belgilarsiz, ovozli o‘qishga qulay 1-3 ravon jumla yoz.`
+          : `Javob tili: ${langName}. Qisqa, tabiiy, insoniy, ovozli o‘qishga qulay 1-3 jumla yoz (ortiqcha markdown belgilarisiz).`,
+        isJavlon ? `\n--- Tizim holati (ma’lumot uchun) ---\n${contextText}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      // Strictly use the shared rotating Gemini API key pool
       const aiResult = await generateAiReplyWithFailover({
         userId,
         uid,
@@ -1196,7 +1301,7 @@ export function createApiApp(): express.Express {
         getDashboardStateForUser(uid, email, displayName, picture),
         buildEnhancedPublicConfig(
           userId,
-          isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid)
+          isUserbotOnline(userId)
         ),
       ]);
       const updatedSnapshot = buildSnapshotFromReport(
@@ -1232,7 +1337,7 @@ export function createApiApp(): express.Express {
           agentId: activeAgent,
           isError: true,
         });
-        res.status(502).json({
+        res.status(aiResult.httpStatus || 503).json({
           ok: false,
           message: aiResult.message,
           agentId: activeAgent,
@@ -1242,14 +1347,23 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      await appendAgentChatMessageForUser(userId, {
-        id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        role: 'assistant',
-        text: aiResult.text,
-        timestamp: nowLabel,
-        agentId: activeAgent,
-        latencyMs: aiResult.latencyMs,
-      });
+      await Promise.all([
+        appendAgentChatMessageForUser(userId, {
+          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role: 'assistant',
+          text: aiResult.text,
+          timestamp: nowLabel,
+          agentId: activeAgent,
+          latencyMs: aiResult.latencyMs,
+        }),
+        touchAgentConversation(userId, activeAgent, aiResult.text),
+        upsertAgentMemory(userId, activeAgent, 'oxirgi_mavzu', message.slice(0, 160)),
+      ]).catch(() => {});
+
+      const explicitFact = extractRememberedFactFromMessage(message);
+      if (explicitFact) {
+        await upsertAgentMemory(userId, activeAgent, explicitFact.key, explicitFact.value).catch(() => {});
+      }
 
       res.json({
         ok: true,
@@ -1323,44 +1437,55 @@ export function createApiApp(): express.Express {
         : [];
 
       const activeAgent = resolveSpecialistAgent(agentMode, message);
-      const { contextText } = await buildLiveAgentContext({
-        userId,
-        uid,
-        email,
-        displayName,
-        picture,
-      });
+      const [{ contextText }, userAgentRow, agentMemories, userTasksList] = await Promise.all([
+        buildLiveAgentContext({
+          userId,
+          uid,
+          email,
+          displayName,
+          picture,
+        }),
+        getUserAgent(userId, activeAgent),
+        listAgentMemory(userId, activeAgent),
+        listUserTasks(userId),
+      ]);
 
       const customEmp = body.customEmployee;
       const empName =
-        customEmp && typeof customEmp.name === 'string'
+        customEmp && typeof customEmp.name === 'string' && customEmp.name.trim()
           ? customEmp.name.trim().slice(0, 60)
-          : 'Javlon';
+          : userAgentRow.name;
       const empRole =
-        customEmp && typeof customEmp.role === 'string'
+        customEmp && typeof customEmp.role === 'string' && customEmp.role.trim()
           ? customEmp.role.trim().slice(0, 80)
-          : 'Rahbar';
+          : userAgentRow.role;
       const empPrompt =
-        customEmp && typeof customEmp.systemPrompt === 'string'
+        (customEmp && typeof customEmp.systemPrompt === 'string' && customEmp.systemPrompt.trim()
           ? customEmp.systemPrompt.trim().slice(0, 900)
-          : '';
-      const empTasks =
-        customEmp && typeof customEmp.tasksSummary === 'string'
-          ? customEmp.tasksSummary.trim().slice(0, 600)
-          : '';
+          : userAgentRow.systemPrompt) || '';
       const empLang =
         customEmp && typeof customEmp.language === 'string'
           ? customEmp.language.trim().slice(0, 8)
           : 'uz';
-      const isJavlon = empName.toLowerCase().includes('javlon') || activeAgent === 'commander';
+      const isJavlon = activeAgent === 'commander';
+
+      const memoryContext = agentMemories
+        .slice(0, 12)
+        .map((m) => `- ${m.key}: ${m.value}`)
+        .join('\n');
+      const dbTasksContext = userTasksList
+        .slice(0, 15)
+        .map((t) => `- [${t.status === 'done' ? 'Bajarildi' : 'Faol'}] (${t.employeeId}) ${t.title} — ${t.dueLabel}`)
+        .join('\n');
 
       const systemPrompt = [
-        `Sen AGENT AI virtual ofisidagi haqiqiy xodimsan. Isming: ${empName}. Lavoziming: ${empRole}.`,
+        `Sen AGENT AI virtual ofisidagi foydalanuvchining shaxsiy xodimisan. Isming: ${empName}. Lavoziming: ${empRole}.`,
         empPrompt ? `Shaxsiyating va vazifang: ${empPrompt}` : '',
         isJavlon
-          ? `Muhim: hozircha Telegram xabarlariga to‘liq javob beradigan YAGONA faol agent sensan (Javlon).`
-          : `Muhim: hozircha sening tashqi vazifang (Telegram, reklama, server) yo‘q — sen faqat ofisda o‘z stolingda o‘tirib ishlayapsan. Foydalanuvchi tashqi vazifa haqida so‘rasa, samimiy qilib hozircha Telegramga faqat Javlon javob berayotganini ayt.`,
-        empTasks ? `Bugungi vazifalar:\n${empTasks}` : '',
+          ? `Muhim: Telegram xabarlariga javob beruvchi bosh agent sensan (Javlon).`
+          : `Muhim: Telegram xabarlari va akkaunt amallari bilan bog‘liq savol bo‘lsa, foydalanuvchiga buni Javlon boshqarishini samimiy eslat, boshqa barcha so‘rovlarga o‘z mutaxassisliging bo‘yicha to‘liq javob ber.`,
+        memoryContext ? `Ushbu foydalanuvchining xotiralari (faqat shu foydalanuvchiga tegishli):\n${memoryContext}` : '',
+        dbTasksContext ? `Bugungi vazifalar:\n${dbTasksContext}` : '',
         empLang === 'uz'
           ? `GAPIRISH USLUBI (Juda muhim):
 - Haqiqiy tirik odamdek, samimiy, tabiiy va jonli suhbatdosh ohangda gapir — robotga o‘xshash quruq shablonlar, ro‘yxatlar, yulduzcha (*) yoki markdown belgilarini UMUMAN ishlatma.
@@ -1412,19 +1537,31 @@ export function createApiApp(): express.Express {
       }).catch(() => {});
 
       if (!aiResult.ok) {
-        sendEvent('error', { message: aiResult.message });
+        sendEvent('error', {
+          message: aiResult.message,
+          status: aiResult.httpStatus || 503,
+        });
         if (!res.writableEnded) res.end();
         return;
       }
 
-      await appendAgentChatMessageForUser(userId, {
-        id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        role: 'assistant',
-        text: aiResult.text,
-        timestamp: nowLabel,
-        agentId: activeAgent,
-        latencyMs: aiResult.latencyMs,
-      }).catch(() => {});
+      await Promise.all([
+        appendAgentChatMessageForUser(userId, {
+          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role: 'assistant',
+          text: aiResult.text,
+          timestamp: nowLabel,
+          agentId: activeAgent,
+          latencyMs: aiResult.latencyMs,
+        }),
+        touchAgentConversation(userId, activeAgent, aiResult.text),
+        upsertAgentMemory(userId, activeAgent, 'oxirgi_mavzu', message.slice(0, 160)),
+      ]).catch(() => {});
+
+      const explicitFact = extractRememberedFactFromMessage(message);
+      if (explicitFact) {
+        await upsertAgentMemory(userId, activeAgent, explicitFact.key, explicitFact.value).catch(() => {});
+      }
 
       sendEvent('done', {
         reply: aiResult.text,
@@ -1456,10 +1593,17 @@ export function createApiApp(): express.Express {
       const body = (req.body || {}) as Record<string, unknown>;
       const text = typeof body.text === 'string' ? body.text.trim().slice(0, 1200) : '';
       if (!text) {
+        void appendDiagnosticLog(userId, 'WARNING', 'tts_api', 'POST /api/agent-chat/tts/live — bo‘sh matn (400)');
         res.status(400).json({ ok: false, message: 'Matn bo‘sh.' });
         return;
       }
       const { agentId, voiceOverride } = parseTtsAgentAndVoice(body);
+      void appendDiagnosticLog(
+        userId,
+        'INFO',
+        'tts_api',
+        `POST /api/agent-chat/tts/live START agent=${agentId} voice=${voiceOverride || 'default'} textLen=${text.length}`
+      );
 
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1471,6 +1615,7 @@ export function createApiApp(): express.Express {
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       };
 
+      let chunksSent = 0;
       const streamRes = await streamUzbekSpeechPcm({
         userId,
         text,
@@ -1478,13 +1623,26 @@ export function createApiApp(): express.Express {
         voiceOverride,
         signal: abortController.signal,
         onPcmChunk: (base64Pcm) => {
+          chunksSent += 1;
           sendEvent('pcm', { data: base64Pcm, sampleRate: 24000 });
         },
       });
 
       if (!streamRes.ok) {
+        void appendDiagnosticLog(
+          userId,
+          'ERROR',
+          'tts_api',
+          `POST /api/agent-chat/tts/live ERROR status=${streamRes.status} chunksSent=${chunksSent} msg="${streamRes.message}"`
+        );
         sendEvent('error', { status: streamRes.status, message: streamRes.message });
       } else {
+        void appendDiagnosticLog(
+          userId,
+          'SUCCESS',
+          'tts_api',
+          `POST /api/agent-chat/tts/live DONE voice=${streamRes.voice} chunksSent=${chunksSent} cacheHit=${streamRes.cacheHit} latencyMs=${streamRes.latencyMs}`
+        );
         sendEvent('done', {
           voice: streamRes.voice,
           model: streamRes.model,
@@ -1494,6 +1652,12 @@ export function createApiApp(): express.Express {
       }
       if (!res.writableEnded) res.end();
     } catch (error) {
+      void appendDiagnosticLog(
+        null,
+        'ERROR',
+        'tts_api',
+        `POST /api/agent-chat/tts/live EXCEPTION: ${error instanceof Error ? error.message : String(error)}`
+      );
       if (!res.headersSent) {
         sendDbError(res, error);
       } else if (!res.writableEnded) {
@@ -1779,6 +1943,12 @@ export function createApiApp(): express.Express {
         }
 
         const { agentId, voiceOverride } = parseTtsAgentAndVoice(body);
+        void appendDiagnosticLog(
+          userId,
+          'INFO',
+          'tts_api',
+          `POST /api/agent-chat/tts START agent=${agentId} voice=${voiceOverride || 'default'} textLen=${text.length}`
+        );
         const result = await synthesizeUzbekSpeechWithFailover({
           userId,
           text,
@@ -1787,9 +1957,18 @@ export function createApiApp(): express.Express {
           signal: abortController.signal,
         });
 
-        if (abortController.signal.aborted || res.writableEnded) return;
+        if (abortController.signal.aborted || res.writableEnded) {
+          void appendDiagnosticLog(userId, 'WARNING', 'tts_api', 'POST /api/agent-chat/tts client ABORTED');
+          return;
+        }
 
         if (!result.ok) {
+          void appendDiagnosticLog(
+            userId,
+            'ERROR',
+            'tts_api',
+            `POST /api/agent-chat/tts ERROR status=${result.status} code=${result.code} msg="${result.message}"`
+          );
           res.status(result.status || 502).json({
             ok: false,
             code: result.code,
@@ -1800,6 +1979,12 @@ export function createApiApp(): express.Express {
           return;
         }
 
+        void appendDiagnosticLog(
+          userId,
+          'SUCCESS',
+          'tts_api',
+          `POST /api/agent-chat/tts DONE voice=${result.voice} key="${result.keyLabel}" bytes=${result.wavMeta.byteLength} cacheHit=${result.cacheHit} latencyMs=${result.latencyMs}`
+        );
         res.json({
           ok: true,
           data: {
@@ -1884,6 +2069,211 @@ export function createApiApp(): express.Express {
     try {
       const { uid } = await resolveAuthUser(req);
       await clearLogsForUser(uid);
+      res.json({ ok: true });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  // --- Multi-User Virtual Office (strictly scoped to authenticated userId) ---
+  app.get('/api/office/bootstrap', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const [agents, messagePage, memory, tasks, conversations] = await Promise.all([
+        listUserAgents(userId),
+        listAgentChatMessagesPageForUser(userId, { limit: 40 }),
+        listAgentMemory(userId),
+        listUserTasks(userId),
+        listAgentConversations(userId),
+      ]);
+      res.json({
+        ok: true,
+        data: {
+          agents,
+          messages: messagePage.messages,
+          messagesHasMore: messagePage.hasMore,
+          messagesNextCursor: messagePage.nextCursor,
+          memory,
+          tasks,
+          conversations,
+        },
+      });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.patch('/api/office/agents/:agentId', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const agentId = normalizeAgentPersonaId(String(req.params.agentId || ''));
+      const body = (req.body || {}) as {
+        statusKind?: unknown;
+        statusLabel?: unknown;
+        posture?: unknown;
+        systemPrompt?: unknown;
+        name?: unknown;
+        role?: unknown;
+      };
+      const updated = await updateUserAgent(userId, agentId, {
+        statusKind:
+          typeof body.statusKind === 'string'
+            ? (body.statusKind as 'passive' | 'listening' | 'speaking' | 'computer' | 'waiting' | 'working')
+            : undefined,
+        statusLabel: typeof body.statusLabel === 'string' ? body.statusLabel : undefined,
+        posture: body.posture === 'stand' || body.posture === 'sit' ? body.posture : undefined,
+        systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : undefined,
+        name: typeof body.name === 'string' ? body.name : undefined,
+        role: typeof body.role === 'string' ? body.role : undefined,
+      });
+      res.json({ ok: true, data: updated });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.get('/api/office/memory', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const rawAgent = typeof req.query.agentId === 'string' ? req.query.agentId : undefined;
+      const memory = await listAgentMemory(userId, rawAgent || undefined);
+      res.json({ ok: true, data: { memory } });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.post('/api/office/memory', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const body = (req.body || {}) as { agentId?: unknown; key?: unknown; value?: unknown };
+      const key = typeof body.key === 'string' ? body.key.trim() : '';
+      const value = typeof body.value === 'string' ? body.value.trim() : '';
+      if (!key) {
+        res.status(400).json({ ok: false, message: 'Xotira kalitini kiriting.' });
+        return;
+      }
+      const saved = await upsertAgentMemory(
+        userId,
+        typeof body.agentId === 'string' ? body.agentId : 'commander',
+        key,
+        value
+      );
+      res.json({ ok: true, data: saved });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.delete('/api/office/memory', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : 'commander';
+      const key = typeof req.query.key === 'string' ? req.query.key : '';
+      if (!key) {
+        res.status(400).json({ ok: false, message: 'Xotira kaliti kerak.' });
+        return;
+      }
+      await deleteAgentMemory(userId, agentId, key);
+      res.json({ ok: true });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  // --- Per-User Tasks (strictly scoped to authenticated userId) ---
+  app.get('/api/tasks', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const rawAgent = typeof req.query.agentId === 'string' ? req.query.agentId : undefined;
+      const tasks = await listUserTasks(userId, rawAgent || undefined);
+      res.json({ ok: true, data: { tasks } });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.post('/api/tasks', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const body = (req.body || {}) as {
+        id?: unknown;
+        agentId?: unknown;
+        employeeId?: unknown;
+        title?: unknown;
+        status?: unknown;
+        priority?: unknown;
+        dueLabel?: unknown;
+      };
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      if (!title) {
+        res.status(400).json({ ok: false, message: 'Vazifa matnini kiriting.' });
+        return;
+      }
+      const agentInput =
+        typeof body.agentId === 'string'
+          ? body.agentId
+          : typeof body.employeeId === 'string'
+          ? body.employeeId
+          : 'commander';
+      const created = await createUserTask(userId, {
+        id: typeof body.id === 'string' ? body.id : undefined,
+        agentId: agentInput,
+        title,
+        status: typeof body.status === 'string' ? body.status : 'pending',
+        priority: typeof body.priority === 'string' ? body.priority : 'normal',
+        dueLabel: typeof body.dueLabel === 'string' ? body.dueLabel : 'Bugun',
+      });
+      res.status(201).json({ ok: true, data: created });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.patch('/api/tasks/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const taskId = String(req.params.id || '').trim();
+      const body = (req.body || {}) as {
+        agentId?: unknown;
+        employeeId?: unknown;
+        title?: unknown;
+        status?: unknown;
+        priority?: unknown;
+        dueLabel?: unknown;
+      };
+      const agentInput =
+        typeof body.agentId === 'string'
+          ? body.agentId
+          : typeof body.employeeId === 'string'
+          ? body.employeeId
+          : undefined;
+      const updated = await updateUserTask(userId, taskId, {
+        agentId: agentInput,
+        title: typeof body.title === 'string' ? body.title : undefined,
+        status: typeof body.status === 'string' ? body.status : undefined,
+        priority: typeof body.priority === 'string' ? body.priority : undefined,
+        dueLabel: typeof body.dueLabel === 'string' ? body.dueLabel : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ ok: false, message: 'Vazifa topilmadi.' });
+        return;
+      }
+      res.json({ ok: true, data: updated });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.delete('/api/tasks/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const taskId = String(req.params.id || '').trim();
+      const deleted = await deleteUserTask(userId, taskId);
+      if (!deleted) {
+        res.status(404).json({ ok: false, message: 'Vazifa topilmadi.' });
+        return;
+      }
       res.json({ ok: true });
     } catch (error) {
       sendDbError(res, error);

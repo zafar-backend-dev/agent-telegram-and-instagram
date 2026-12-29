@@ -169,6 +169,7 @@ export const conversations = pgTable(
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
     externalId: text('external_id').notNull(),
+    agentId: text('agent_id'),
     chatTitle: text('chat_title').notNull().default(''),
     chatType: text('chat_type').notNull().default('private'),
     username: text('username').notNull().default(''),
@@ -177,6 +178,8 @@ export const conversations = pgTable(
     summary: text('summary').notNull().default(''),
     messagesJson: jsonb('messages_json').$type<Array<Record<string, unknown>>>().notNull(),
     sortOrder: integer('sort_order').notNull().default(0),
+    startedAt: timestamp('started_at', { withTimezone: true }).defaultNow(),
+    lastMessageAt: timestamp('last_message_at', { withTimezone: true }),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
   (t) => [uniqueIndex('conversations_user_ext_idx').on(t.userId, t.externalId)]
@@ -240,4 +243,57 @@ export const agentChatMessages = pgTable(
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (t) => [uniqueIndex('agent_chat_messages_user_ext_idx').on(t.userId, t.externalId)]
+);
+
+export const userAgents = pgTable(
+  'user_agents',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    agentId: text('agent_id').notNull(), // 'commander' | 'analyst' | 'sentinel' | 'scout'
+    name: text('name').notNull(),
+    role: text('role').notNull(),
+    systemPrompt: text('system_prompt').notNull().default(''),
+    statusKind: text('status_kind').notNull().default('passive'), // 'passive' | 'listening' | 'speaking' | 'computer' | 'waiting' | 'working'
+    statusLabel: text('status_label').notNull().default('Passiv'),
+    posture: text('posture').notNull().default('sit'), // 'sit' | 'stand'
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex('user_agents_user_agent_idx').on(t.userId, t.agentId)]
+);
+
+export const agentMemory = pgTable(
+  'agent_memory',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    agentId: text('agent_id').notNull(), // 'commander' | 'analyst' | 'sentinel' | 'scout'
+    key: text('key').notNull(),
+    value: text('value').notNull().default(''),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex('agent_memory_user_agent_key_idx').on(t.userId, t.agentId, t.key)]
+);
+
+export const userTasks = pgTable(
+  'user_tasks',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    externalId: text('external_id').notNull(),
+    agentId: text('agent_id').notNull().default('commander'),
+    title: text('title').notNull(),
+    status: text('status').notNull().default('pending'), // 'pending' | 'in_progress' | 'done'
+    priority: text('priority').notNull().default('normal'), // 'low' | 'normal' | 'high'
+    dueLabel: text('due_label').notNull().default('Bugun'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex('user_tasks_user_ext_idx').on(t.userId, t.externalId)]
 );

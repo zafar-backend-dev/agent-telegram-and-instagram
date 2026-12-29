@@ -4,11 +4,10 @@ import { db, isDatabaseConfigured } from './index.ts';
 import { userIntegrations } from './schema.ts';
 
 export type IntegrationPlatform = 'telegram' | 'instagram' | 'youtube';
-export type TelegramIntegrationMode = 'bot_token' | 'session';
+export type TelegramIntegrationMode = 'session';
 
 export interface TelegramCredentialsPayload {
   mode: TelegramIntegrationMode;
-  botToken?: string;
   sessionString?: string;
   apiId?: string;
   apiHash?: string;
@@ -37,7 +36,6 @@ export interface DecryptedTelegramIntegration {
   userId: string;
   status: string;
   mode: TelegramIntegrationMode;
-  botToken: string;
   sessionString: string;
   apiId: string;
   apiHash: string;
@@ -94,7 +92,7 @@ export async function listUserIntegrationsPublic(
         platform: 'telegram',
         status: row.status === 'connected' ? 'connected' : row.status === 'error' ? 'error' : 'disconnected',
         connected: row.status === 'connected',
-        mode: meta.mode === 'bot_token' ? 'bot_token' : 'session',
+        mode: 'session',
         accountName: typeof meta.accountName === 'string' ? meta.accountName : '',
         username: typeof meta.username === 'string' ? meta.username : '',
         phoneMasked: typeof meta.phoneMasked === 'string' ? meta.phoneMasked : '',
@@ -130,7 +128,7 @@ export async function listUserIntegrationsPublic(
       platform: 'telegram',
       status: isConnected ? 'connected' : tgRow.status === 'error' ? 'error' : 'disconnected',
       connected: isConnected,
-      mode: meta.mode === 'bot_token' ? 'bot_token' : 'session',
+      mode: 'session',
       accountName: typeof meta.accountName === 'string' ? meta.accountName : '',
       username: typeof meta.username === 'string' ? meta.username : '',
       phoneMasked: typeof meta.phoneMasked === 'string' ? meta.phoneMasked : '',
@@ -178,8 +176,7 @@ export async function getUserTelegramIntegrationDecrypted(
     return {
       userId: uid,
       status,
-      mode: parsed.mode === 'bot_token' ? 'bot_token' : 'session',
-      botToken: typeof parsed.botToken === 'string' ? parsed.botToken.trim() : '',
+      mode: 'session',
       sessionString: typeof parsed.sessionString === 'string' ? parsed.sessionString.trim() : '',
       apiId: typeof parsed.apiId === 'string' ? parsed.apiId.trim() : '',
       apiHash: typeof parsed.apiHash === 'string' ? parsed.apiHash.trim() : '',
@@ -190,50 +187,6 @@ export async function getUserTelegramIntegrationDecrypted(
   }
 }
 
-export async function listConnectedTelegramBotIntegrations(): Promise<
-  Array<{ uid: string; botToken: string }>
-> {
-  const out: Array<{ uid: string; botToken: string }> = [];
-
-  const extractBot = (uid: string, enc: string) => {
-    const raw = decryptSecret(enc);
-    if (!raw) return;
-    try {
-      const parsed = JSON.parse(raw) as Partial<TelegramCredentialsPayload>;
-      if (parsed.mode === 'bot_token' && parsed.botToken?.trim()) {
-        out.push({ uid, botToken: parsed.botToken.trim() });
-      }
-    } catch {
-      // ignore malformed credentials
-    }
-  };
-
-  if (!isDatabaseConfigured) {
-    for (const [k, row] of memFallback.entries()) {
-      if (k.endsWith('::telegram') && row.status === 'connected' && row.credentialsEncrypted) {
-        extractBot(k.slice(0, -'::telegram'.length), row.credentialsEncrypted);
-      }
-    }
-    return out;
-  }
-
-  const rows = await db
-    .select({
-      userId: userIntegrations.userId,
-      credentialsEncrypted: userIntegrations.credentialsEncrypted,
-      status: userIntegrations.status,
-    })
-    .from(userIntegrations)
-    .where(and(eq(userIntegrations.platform, 'telegram'), eq(userIntegrations.status, 'connected')));
-
-  for (const r of rows) {
-    if (r.credentialsEncrypted) {
-      extractBot(r.userId, r.credentialsEncrypted);
-    }
-  }
-  return out;
-}
-
 export async function upsertUserTelegramIntegration(options: {
   uid: string;
   credentials: TelegramCredentialsPayload;
@@ -241,12 +194,9 @@ export async function upsertUserTelegramIntegration(options: {
   username: string;
   phoneMasked?: string;
 }): Promise<UserIntegrationPublicItem> {
-  const tokenPreview =
-    options.credentials.mode === 'bot_token' && options.credentials.botToken
-      ? maskSecret(options.credentials.botToken)
-      : options.credentials.sessionString
-      ? maskSecret(options.credentials.sessionString)
-      : '';
+  const tokenPreview = options.credentials.sessionString
+    ? maskSecret(options.credentials.sessionString)
+    : '';
 
   const encrypted = encryptSecret(JSON.stringify(options.credentials));
   const metaJson: Record<string, unknown> = {

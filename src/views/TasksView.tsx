@@ -8,32 +8,47 @@ import {
 } from 'lucide-react';
 import {
   INITIAL_EMPLOYEES,
-  INITIAL_TASKS,
   type OfficeTask,
 } from '../components/virtual-office/types';
+import {
+  createOfficeTask,
+  deleteOfficeTask,
+  fetchOfficeTasks,
+  updateOfficeTask,
+} from '../services/api';
+import type { UserTaskPriority, UserTaskRecord } from '../types';
 
-const TASKS_STORAGE_KEY = 'agent_vo_tasks_v2';
-
-function loadTasks(): OfficeTask[] {
+function mapRecordToOfficeTask(rec: UserTaskRecord): OfficeTask {
+  const priority: OfficeTask['priority'] =
+    rec.priority === 'high' ? 'high' : rec.priority === 'low' ? 'low' : 'medium';
+  let createdLabel = rec.dueLabel || 'Bugun';
   try {
-    const raw = window.localStorage.getItem(TASKS_STORAGE_KEY);
-    if (!raw) return INITIAL_TASKS;
-    const parsed = JSON.parse(raw) as unknown;
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      return parsed as OfficeTask[];
+    const dt = new Date(rec.createdAt);
+    if (!Number.isNaN(dt.getTime())) {
+      createdLabel = dt.toLocaleTimeString('uz-UZ', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
     }
-    return INITIAL_TASKS;
   } catch {
-    return INITIAL_TASKS;
+    // keep dueLabel
   }
+  return {
+    id: rec.id,
+    title: rec.title,
+    completed: rec.status === 'done',
+    assigneeId: rec.employeeId || 'javlon',
+    priority,
+    dueLabel: rec.dueLabel || 'Bugun',
+    createdAt: createdLabel,
+  };
 }
 
-function saveTasks(tasks: OfficeTask[]): void {
-  try {
-    window.localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(tasks));
-  } catch {
-    // ignore storage errors
-  }
+function toApiPriority(priority: OfficeTask['priority']): UserTaskPriority {
+  if (priority === 'high') return 'high';
+  if (priority === 'low') return 'low';
+  return 'normal';
 }
 
 export function TasksView({
@@ -41,25 +56,29 @@ export function TasksView({
 }: {
   onNotify?: (tone: 'success' | 'info' | 'error', message: string) => void;
 }) {
-  const [tasks, setTasks] = useState<OfficeTask[]>(() => loadTasks());
+  const [tasks, setTasks] = useState<OfficeTask[]>([]);
+  const [loading, setLoading] = useState(true);
   const [title, setTitle] = useState('');
   const [assigneeId, setAssigneeId] = useState(INITIAL_EMPLOYEES[0]?.id ?? 'javlon');
   const [priority, setPriority] = useState<OfficeTask['priority']>('medium');
   const [filter, setFilter] = useState<'all' | 'open' | 'done'>('all');
 
   useEffect(() => {
-    saveTasks(tasks);
-  }, [tasks]);
-
-  useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === TASKS_STORAGE_KEY) {
-        setTasks(loadTasks());
+    let active = true;
+    setLoading(true);
+    void fetchOfficeTasks().then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setTasks(res.tasks.map(mapRecordToOfficeTask));
+      } else {
+        onNotify?.('error', 'Vazifalarni bazadan yuklab bo‘lmadi.');
       }
+      setLoading(false);
+    });
+    return () => {
+      active = false;
     };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, []);
+  }, [onNotify]);
 
   const filteredTasks = useMemo(() => {
     if (filter === 'open') return tasks.filter((t) => !t.completed);
@@ -69,38 +88,54 @@ export function TasksView({
 
   const completedCount = tasks.filter((t) => t.completed).length;
 
-  const handleAdd = (e: React.FormEvent) => {
+  const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = title.trim();
     if (!trimmed) return;
-    const now = new Date().toLocaleTimeString('uz-UZ', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    const next: OfficeTask = {
-      id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      title: trimmed,
-      completed: false,
-      assigneeId,
-      priority,
-      dueLabel: 'Bugun',
-      createdAt: now,
-    };
-    setTasks((prev) => [next, ...prev]);
     setTitle('');
-    onNotify?.('success', 'Yangi vazifa qo‘shildi.');
+    const res = await createOfficeTask({
+      employeeId: assigneeId,
+      title: trimmed,
+      status: 'pending',
+      priority: toApiPriority(priority),
+      dueLabel: 'Bugun',
+    });
+    if (res.ok && res.data) {
+      setTasks((prev) => [mapRecordToOfficeTask(res.data!), ...prev]);
+      onNotify?.('success', 'Yangi vazifa bazaga saqlandi.');
+    } else {
+      onNotify?.('error', res.message || 'Vazifani saqlab bo‘lmadi.');
+    }
   };
 
-  const handleToggle = (id: string) => {
+  const handleToggle = async (id: string) => {
+    const target = tasks.find((t) => t.id === id);
+    if (!target) return;
+    const nextDone = !target.completed;
     setTasks((prev) =>
-      prev.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t))
+      prev.map((t) => (t.id === id ? { ...t, completed: nextDone } : t))
     );
+    const res = await updateOfficeTask(id, {
+      status: nextDone ? 'done' : 'pending',
+    });
+    if (!res.ok) {
+      setTasks((prev) =>
+        prev.map((t) => (t.id === id ? { ...t, completed: !nextDone } : t))
+      );
+      onNotify?.('error', 'Vazifa holatini yangilab bo‘lmadi.');
+    }
   };
 
-  const handleDelete = (id: string) => {
+  const handleDelete = async (id: string) => {
+    const prevTasks = tasks;
     setTasks((prev) => prev.filter((t) => t.id !== id));
-    onNotify?.('info', 'Vazifa o‘chirildi.');
+    const ok = await deleteOfficeTask(id);
+    if (ok) {
+      onNotify?.('info', 'Vazifa o‘chirildi.');
+    } else {
+      setTasks(prevTasks);
+      onNotify?.('error', 'Vazifani o‘chirib bo‘lmadi.');
+    }
   };
 
   const priorityLabel = (p: OfficeTask['priority']) =>
@@ -186,7 +221,11 @@ export function TasksView({
       </form>
 
       <div className="space-y-2.5">
-        {filteredTasks.length === 0 ? (
+        {loading ? (
+          <div className="glass-panel flex flex-col items-center justify-center rounded-2xl border border-white/10 py-14 text-center">
+            <p className="text-sm text-slate-400">Vazifalar yuklanmoqda...</p>
+          </div>
+        ) : filteredTasks.length === 0 ? (
           <div className="glass-panel flex flex-col items-center justify-center rounded-2xl border border-white/10 py-14 text-center">
             <ClipboardCheck className="h-8 w-8 text-slate-500" />
             <p className="mt-3 text-sm font-medium text-slate-300">

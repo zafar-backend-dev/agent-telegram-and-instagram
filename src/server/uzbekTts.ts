@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
-import { getServerConfig } from '../../const.js';
-import {
-  appendAgentLog,
-  listGeminiKeysDecrypted,
-  markGeminiKeyFailure,
-  markGeminiKeySuccess,
-} from '../db/agentSecrets.ts';
+import { appendDiagnosticLog } from '../db/agentSecrets.ts';
 import { readGlobalAiSettings } from '../db/globalSettings.ts';
+import {
+  type RotatedGeminiKey,
+  SERVER_BUSY_MESSAGE_UZ,
+  getRotatedGeminiPool,
+  recordGeminiKeyFailure,
+  recordGeminiKeySuccess,
+} from './geminiKeyPool.ts';
 import {
   type UzbekAgentId,
   buildUzbekSpeechStyle,
@@ -109,73 +110,24 @@ function getAudioAiClient(apiKey: string): GoogleGenAI {
   return client;
 }
 
-const audioKeyCursorGlobal = globalThis as typeof globalThis & {
-  _geminiAudioKeyCursor?: Map<number, number>;
-};
-function getAudioKeyCursorMap(): Map<number, number> {
-  if (!audioKeyCursorGlobal._geminiAudioKeyCursor) {
-    audioKeyCursorGlobal._geminiAudioKeyCursor = new Map<number, number>();
-  }
-  return audioKeyCursorGlobal._geminiAudioKeyCursor;
-}
-
-interface KeyCandidate {
-  id?: number;
-  label: string;
-  apiKey: string;
-  isCooling?: boolean;
-}
-
 /**
- * Full rotating Gemini API key pool for TTS & STT:
- * 1) Rotates across all healthy uploaded keys (round-robin) so quota lasts maximally long.
- * 2) Appends cooling keys sorted by soonest expiry as last-resort (since TTS/STT quotas can differ from chat).
- * 3) Always appends server GEMINI_API_KEY env fallback if distinct from uploaded keys.
+ * Delegates to the shared global round-robin Gemini API key pool
+ * (`geminiKeyPool.ts`), skipping exhausted keys and respecting
+ * 429 (60s) / 503 (30s) cooldown windows across BOTH LLM and TTS/STT.
  */
-async function getRotatedGeminiKeyCandidates(userId: number): Promise<KeyCandidate[]> {
-  const globalAi = await readGlobalAiSettings();
-  const globalEnabled = globalAi.geminiApiKeys.filter((k) => k.enabled && k.status !== 'invalid');
-  const seen = new Set<string>();
-  const candidates: KeyCandidate[] = [];
-  const pushUnique = (item: KeyCandidate) => {
-    const cleaned = item.apiKey.trim();
-    if (!cleaned || seen.has(cleaned)) return;
-    seen.add(cleaned);
-    candidates.push({ ...item, apiKey: cleaned });
+async function getRotatedGeminiKeyPoolForAudio(userId: number): Promise<{
+  keys: RotatedGeminiKey[];
+  allBusyOrExhausted: boolean;
+}> {
+  const pool = await getRotatedGeminiPool({
+    userId,
+    advanceCursor: true,
+    includeCoolingFallback: false,
+  });
+  return {
+    keys: pool.orderedKeys,
+    allBusyOrExhausted: pool.allBusyOrExhausted,
   };
-
-  if (globalEnabled.length > 0) {
-    const cursorMap = getAudioKeyCursorMap();
-    const startIdx = (cursorMap.get(userId) ?? 0) % globalEnabled.length;
-    cursorMap.set(userId, (startIdx + 1) % globalEnabled.length);
-    for (let i = 0; i < globalEnabled.length; i++) {
-      const k = globalEnabled[(startIdx + i) % globalEnabled.length];
-      pushUnique({ label: k.label, apiKey: k.apiKey });
-    }
-  }
-
-  const keys = await listGeminiKeysDecrypted(userId);
-  const now = Date.now();
-  const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
-  const readyKeys = enabledKeys.filter(
-    (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
-  );
-  const coolingKeys = enabledKeys
-    .filter((k) => k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil.getTime() > now)
-    .sort((a, b) => (a.cooldownUntil?.getTime() ?? 0) - (b.cooldownUntil?.getTime() ?? 0));
-
-  for (const k of readyKeys) {
-    pushUnique({ id: k.id, label: k.label, apiKey: k.apiKey });
-  }
-  for (const k of coolingKeys) {
-    pushUnique({ id: k.id, label: k.label, apiKey: k.apiKey, isCooling: true });
-  }
-  const envKey = getServerConfig().keys.geminiApiKey;
-  if (envKey) {
-    pushUnique({ label: 'Server ENV', apiKey: envKey });
-  }
-
-  return candidates;
 }
 
 // ---------------------------------------------------------------------------
@@ -744,11 +696,19 @@ async function callSingleGeminiTts(options: {
     const interaction = await Promise.race([callPromise, abortPromise]);
 
     const latencyMs = Math.round(performance.now() - start);
+    const ixObj = (interaction && typeof interaction === 'object' ? interaction : {}) as Record<string, unknown>;
     const audio = (
-      interaction as { output_audio?: { data?: string; mime_type?: string } }
+      ixObj as { output_audio?: { data?: string; mime_type?: string } }
     ).output_audio;
 
     if (!audio?.data) {
+      const topKeys = Object.keys(ixObj).join(',') || 'none';
+      void appendDiagnosticLog(
+        null,
+        'ERROR',
+        'tts',
+        `Upstream BO'SH audio qaytardi: model=${TTS_MODEL} voice=${options.voice} langTag=${options.includeLanguageTag} latencyMs=${latencyMs} responseKeys=[${topKeys}]`
+      );
       return {
         ok: false,
         status: 502,
@@ -904,6 +864,12 @@ async function synthesizeChunkInternal(options: {
 
   const cached = getCachedTtsAudio(cacheKey, options.userId);
   if (cached) {
+    void appendDiagnosticLog(
+      options.userId,
+      'INFO',
+      'tts',
+      `Cache HIT (unary): agent=${options.agentId} voice=${cached.voice} bytes=${cached.byteSize} dur=${cached.wavMeta.durationSec ?? '?'}s`
+    );
     return {
       ok: true,
       audioBase64: cached.audioBase64,
@@ -920,9 +886,17 @@ async function synthesizeChunkInternal(options: {
     };
   }
 
+  void appendDiagnosticLog(
+    options.userId,
+    'INFO',
+    'tts',
+    `Unary START: agent=${options.agentId} voice=${options.voice} model=${TTS_MODEL} textLen=${normalizedText.length} splitDepth=${options.splitDepth}`
+  );
+
   try {
     await acquireUserSlot(options.userId, options.signal);
   } catch {
+    void appendDiagnosticLog(options.userId, 'WARNING', 'tts', 'Unary ABORTED navbatda (concurrency slot).');
     return {
       ok: false,
       status: 499,
@@ -937,6 +911,12 @@ async function synthesizeChunkInternal(options: {
   try {
     const globalAi = await readGlobalAiSettings();
     if (!globalAi.ttsConfig.enabled) {
+      void appendDiagnosticLog(
+        options.userId,
+        'WARNING',
+        'tts',
+        `TTS global o‘chirilgan (ai_settings.tts_config.enabled=false) source=${globalAi.source}`
+      );
       return {
         ok: false,
         status: 503,
@@ -948,16 +928,24 @@ async function synthesizeChunkInternal(options: {
       };
     }
 
-    const candidates = await getRotatedGeminiKeyCandidates(options.userId);
+    const pool = await getRotatedGeminiKeyPoolForAudio(options.userId);
+    const candidates = pool.keys;
 
     if (candidates.length === 0) {
+      void appendDiagnosticLog(
+        options.userId,
+        'ERROR',
+        'tts',
+        `Unary kalit yo‘q! allBusyOrExhausted=${pool.allBusyOrExhausted} aiSettingsSource=${globalAi.source} aiSettingsKeys=${globalAi.geminiApiKeys.length}`
+      );
       return {
         ok: false,
         status: 503,
-        code: 'no_key',
-        retryable: false,
-        message:
-          'TTS API kaliti sozlanmagan. Administrator bilan bog‘laning.',
+        code: pool.allBusyOrExhausted ? 'quota' : 'no_key',
+        retryable: pool.allBusyOrExhausted,
+        message: pool.allBusyOrExhausted
+          ? 'Gemini API kaliti topilmadi yoki barchasi band'
+          : 'TTS API kaliti sozlanmagan',
         normalizedText,
         model: TTS_MODEL,
       };
@@ -982,6 +970,12 @@ async function synthesizeChunkInternal(options: {
         };
       }
 
+      void appendDiagnosticLog(
+        options.userId,
+        'INFO',
+        'tts',
+        `Unary urinish: model=${TTS_MODEL} voice=${options.voice} source=${keyItem.source} label="${keyItem.label}" mask="${keyItem.keyMask}"`
+      );
       const res = await callSingleKeyWithBackoff({
         apiKey: keyItem.apiKey,
         normalizedText,
@@ -991,9 +985,15 @@ async function synthesizeChunkInternal(options: {
       });
 
       if (res.ok) {
-        if (keyItem.id) await markGeminiKeySuccess(keyItem.id).catch(() => {});
+        await recordGeminiKeySuccess(keyItem).catch(() => {});
         const wavMeta = inspectWavMetadata(res.audioBase64);
         const keyLabel = keyItem.label;
+        void appendDiagnosticLog(
+          options.userId,
+          'SUCCESS',
+          'tts',
+          `Unary OK: label="${keyLabel}" mask="${keyItem.keyMask}" latencyMs=${res.latencyMs} mime=${res.mimeType} bytes=${wavMeta.byteLength} validWav=${wavMeta.validWav} dur=${wavMeta.durationSec ?? '?'}s`
+        );
         setCachedTtsAudio({
           key: cacheKey,
           userId: options.userId,
@@ -1048,47 +1048,17 @@ async function synthesizeChunkInternal(options: {
         break;
       }
 
-      const quotaHit = isQuotaError(res.status, res.message);
-      const invalidHit = isInvalidKeyError(res.status, res.message);
-      if (quotaHit) sawQuota = true;
-      if (invalidHit) sawInvalid = true;
-      if (res.timedOut) sawTimeout = true;
+      const fail = await recordGeminiKeyFailure(keyItem, res.status, res.message);
+      if (fail.classified === 'quota') sawQuota = true;
+      if (fail.classified === 'invalid') sawInvalid = true;
+      if (res.timedOut || fail.classified === 'busy') sawTimeout = true;
 
-      if (keyItem.id) {
-        if (quotaHit) {
-          await markGeminiKeyFailure(
-            keyItem.id,
-            'cooldown',
-            'TTS limiti tugadi — keyingi kalitga o‘tildi',
-            60
-          ).catch(() => {});
-          await appendAgentLog(
-            options.userId,
-            'WARNING',
-            'ai',
-            `${keyItem.label} TTS limiti tugadi — keyingi kalitga avtomatik o‘tilmoqda.`
-          ).catch(() => {});
-        } else if (invalidHit) {
-          await markGeminiKeyFailure(
-            keyItem.id,
-            'invalid',
-            'API kalit noto‘g‘ri yoki ruxsat yo‘q'
-          ).catch(() => {});
-          await appendAgentLog(
-            options.userId,
-            'ERROR',
-            'ai',
-            `${keyItem.label} TTS uchun yaroqsiz deb belgilandi — keyingi kalitga o‘tilmoqda.`
-          ).catch(() => {});
-        } else {
-          await appendAgentLog(
-            options.userId,
-            'ERROR',
-            'ai',
-            `TTS (${TTS_MODEL}) xatoligi (${keyItem.label}): ${res.message}`
-          ).catch(() => {});
-        }
-      }
+      await appendDiagnosticLog(
+        options.userId,
+        fail.classified === 'invalid' ? 'ERROR' : 'WARNING',
+        'tts',
+        `Unary FAIL (${fail.classified}): label="${keyItem.label}" mask="${keyItem.keyMask}" httpStatus=${res.status} timedOut=${Boolean(res.timedOut)} cooldownSec=${fail.cooldownSec} err="${res.message}"`
+      );
     }
 
     if (sawTooLong) {
@@ -1103,14 +1073,13 @@ async function synthesizeChunkInternal(options: {
       };
     }
 
-    if (sawQuota && !sawTimeout) {
+    if (sawQuota || sawTimeout) {
       return {
         ok: false,
-        status: 429,
-        code: 'quota',
-        retryable: false,
-        message:
-          'Barcha faol Gemini API kalitlarining TTS limiti (quota) tugadi. Biroz kuting yoki yangi kalit qo‘shing.',
+        status: 503,
+        code: sawQuota ? 'quota' : 'timeout',
+        retryable: true,
+        message: 'Server band, keyinroq urinib ko‘ring',
         normalizedText,
         model: TTS_MODEL,
       };
@@ -1119,10 +1088,10 @@ async function synthesizeChunkInternal(options: {
     if (sawInvalid && !sawQuota && !sawTimeout) {
       return {
         ok: false,
-        status: 403,
+        status: 503,
         code: 'invalid_key',
         retryable: false,
-        message: 'Gemini API kalitlari yaroqsiz yoki ruxsat berilmagan.',
+        message: 'Gemini API kaliti topilmadi yoki barchasi band',
         normalizedText,
         model: TTS_MODEL,
       };
@@ -1130,12 +1099,12 @@ async function synthesizeChunkInternal(options: {
 
     return {
       ok: false,
-      status: sawTimeout ? 504 : 502,
-      code: sawTimeout ? 'timeout' : 'upstream',
+      status: 503,
+      code: 'upstream',
       retryable: true,
-      message: sawTimeout
-        ? 'Gemini TTS serveri vaqtida javob bermadi (timeout). Qayta urinib ko‘ring.'
-        : `TTS so‘rovida xatolik yuz berdi: ${lastErrorMessage || 'Noma’lum xatolik'}`,
+      message: lastErrorMessage
+        ? 'Server band, keyinroq urinib ko‘ring'
+        : 'Gemini API kaliti topilmadi yoki barchasi band',
       normalizedText,
       model: TTS_MODEL,
     };
@@ -1405,22 +1374,48 @@ export async function streamUzbekSpeechPcm(options: {
   }
 
   // 2) Check global TTS enabled flag & rotate Gemini keys from read-only ai_settings
+  void appendDiagnosticLog(
+    options.userId,
+    'INFO',
+    'tts',
+    `Live START: agent=${options.agentId} voice=${voice} model=${TTS_MODEL} textLen=${normalizedText.length}`
+  );
   const globalAi = await readGlobalAiSettings();
   if (!globalAi.ttsConfig.enabled) {
+    void appendDiagnosticLog(
+      options.userId,
+      'WARNING',
+      'tts',
+      `Live TTS global o‘chirilgan (tts_config.enabled=false) source=${globalAi.source}`
+    );
     return {
       ok: false,
       status: 503,
       message: 'Ovozli o‘qish tizimi administrator tomonidan vaqtincha o‘chirilgan.',
     };
   }
-  const candidates = await getRotatedGeminiKeyCandidates(options.userId);
+  const pool = await getRotatedGeminiKeyPoolForAudio(options.userId);
+  const candidates = pool.keys;
   if (candidates.length === 0) {
-    return { ok: false, status: 401, message: 'TTS API kaliti yo‘q yoki sozlanmagan (401)' };
+    void appendDiagnosticLog(
+      options.userId,
+      'ERROR',
+      'tts',
+      `Live kalit yo‘q! allBusyOrExhausted=${pool.allBusyOrExhausted} aiSettingsSource=${globalAi.source} aiSettingsKeys=${globalAi.geminiApiKeys.length}`
+    );
+    return {
+      ok: false,
+      status: 503,
+      message: pool.allBusyOrExhausted
+        ? 'Gemini API kaliti topilmadi yoki barchasi band'
+        : 'TTS API kaliti sozlanmagan',
+    };
   }
 
   try {
     await acquireUserSlot(options.userId, options.signal);
   } catch {
+    void appendDiagnosticLog(options.userId, 'WARNING', 'tts', 'Live TTS ABORTED navbatda.');
     return { ok: false, status: 499, message: 'So‘rov bekor qilindi.' };
   }
 
@@ -1428,8 +1423,15 @@ export async function streamUzbekSpeechPcm(options: {
     let lastError = 'Audio yaratilmadi — model javob qaytarmadi.';
     let lastStatus = 502;
     let sawUpstreamError = false;
+    let sawBusyOrQuota = false;
     for (const candidate of candidates) {
       if (options.signal?.aborted) return { ok: false, status: 499, message: 'Bekor qilindi.' };
+      void appendDiagnosticLog(
+        options.userId,
+        'INFO',
+        'tts',
+        `Live urinish: model=${TTS_MODEL} voice=${voice} source=${candidate.source} label="${candidate.label}" mask="${candidate.keyMask}"`
+      );
       const attemptStream = async (includeLanguageTag: boolean) => {
         const pcmBuffers: Buffer[] = [];
         let emitted = false;
@@ -1490,6 +1492,7 @@ export async function streamUzbekSpeechPcm(options: {
           const fullPcm = Buffer.concat(result.pcmBuffers);
           const wav = buildWavFromPcm(fullPcm, 24000, 1, 16);
           const audioBase64 = wav.toString('base64');
+          const wavMeta = inspectWavMetadata(audioBase64);
           setCachedTtsAudio({
             key: cacheKey,
             userId: options.userId,
@@ -1500,9 +1503,15 @@ export async function streamUzbekSpeechPcm(options: {
             normalizedText,
             style,
             keyLabel: candidate.label,
-            wavMeta: inspectWavMetadata(audioBase64),
+            wavMeta,
           });
-          if (candidate.id) await markGeminiKeySuccess(candidate.id).catch(() => {});
+          await recordGeminiKeySuccess(candidate).catch(() => {});
+          void appendDiagnosticLog(
+            options.userId,
+            'SUCCESS',
+            'tts',
+            `Live OK: label="${candidate.label}" mask="${candidate.keyMask}" chunks=${result.pcmBuffers.length} pcmBytes=${fullPcm.length} dur=${wavMeta.durationSec ?? '?'}s latencyMs=${Math.round(performance.now() - start)}`
+          );
           return {
             ok: true,
             voice,
@@ -1511,31 +1520,52 @@ export async function streamUzbekSpeechPcm(options: {
             latencyMs: Math.round(performance.now() - start),
           };
         }
+        void appendDiagnosticLog(
+          options.userId,
+          'ERROR',
+          'tts',
+          `Live BO'SH stream qaytardi: label="${candidate.label}" mask="${candidate.keyMask}" model=${TTS_MODEL} voice=${voice}`
+        );
       } catch (err) {
         sawUpstreamError = true;
         const { status, message } = extractErrorDetails(err);
         lastStatus = status > 0 ? status : 502;
         lastError = message.slice(0, 240);
         if (emittedAny) {
-          return { ok: false, status: lastStatus, message: lastError };
+          void appendDiagnosticLog(
+            options.userId,
+            'WARNING',
+            'tts',
+            `Live stream o‘rtasida uzildi: label="${candidate.label}" status=${status} err="${lastError}"`
+          );
+          return { ok: false, status: 503, message: 'Server band, keyinroq urinib ko‘ring' };
         }
-        if (candidate.id && isQuotaError(status, message)) {
+        const fail = await recordGeminiKeyFailure(candidate, status, message);
+        if (fail.classified === 'quota') {
+          sawBusyOrQuota = true;
           lastStatus = 429;
-          await markGeminiKeyFailure(candidate.id, 'cooldown', 'TTS limiti tugadi — keyingi kalitga o‘tildi', 60).catch(() => {});
-          await appendAgentLog(options.userId, 'WARNING', 'ai', `${candidate.label} Live TTS limiti tugadi — keyingi kalitga o‘tilmoqda.`).catch(() => {});
-        } else if (candidate.id && isInvalidKeyError(status, message)) {
-          lastStatus = status === 403 ? 403 : 401;
-          await markGeminiKeyFailure(candidate.id, 'invalid', 'API kalit yaroqsiz').catch(() => {});
-          await appendAgentLog(options.userId, 'ERROR', 'ai', `${candidate.label} Live TTS uchun yaroqsiz — keyingi kalitga o‘tilmoqda.`).catch(() => {});
-        } else if (isTransientError(status, message) && status === 503) {
+        } else if (fail.classified === 'busy') {
+          sawBusyOrQuota = true;
           lastStatus = 503;
+        } else if (fail.classified === 'invalid') {
+          lastStatus = status === 403 ? 403 : 401;
         }
+        void appendDiagnosticLog(
+          options.userId,
+          fail.classified === 'invalid' ? 'ERROR' : 'WARNING',
+          'tts',
+          `Live FAIL (${fail.classified}): label="${candidate.label}" mask="${candidate.keyMask}" httpStatus=${status} cooldownSec=${fail.cooldownSec} err="${lastError}"`
+        );
       }
     }
     return {
       ok: false,
-      status: sawUpstreamError ? lastStatus : 502,
-      message: sawUpstreamError ? lastError : 'Audio yaratilmadi — model javob qaytarmadi.',
+      status: 503,
+      message: sawBusyOrQuota
+        ? 'Server band, keyinroq urinib ko‘ring'
+        : sawUpstreamError
+        ? 'Gemini API kaliti topilmadi yoki barchasi band'
+        : SERVER_BUSY_MESSAGE_UZ || lastStatus.toString() || lastError,
     };
   } finally {
     releaseUserSlot(options.userId);
@@ -1598,9 +1628,16 @@ export async function transcribeUzbekAudio(options: {
   }
   const cleanMime = normalizeAudioMimeType(options.mimeType);
 
-  const candidates = await getRotatedGeminiKeyCandidates(options.userId);
+  const pool = await getRotatedGeminiKeyPoolForAudio(options.userId);
+  const candidates = pool.keys;
   if (candidates.length === 0) {
-    return { ok: false, status: 503, message: 'Faol Gemini API kaliti topilmadi.' };
+    return {
+      ok: false,
+      status: 503,
+      message: pool.allBusyOrExhausted
+        ? SERVER_BUSY_MESSAGE_UZ
+        : 'Faol Gemini API kaliti topilmadi.',
+    };
   }
 
   const langPrompt =
@@ -1644,7 +1681,7 @@ export async function transcribeUzbekAudio(options: {
         )) as { output_text?: string };
 
         const text = cleanTranscriptText(String(interaction?.output_text || ''));
-        if (candidate.id) await markGeminiKeySuccess(candidate.id).catch(() => {});
+        await recordGeminiKeySuccess(candidate).catch(() => {});
         return {
           ok: true,
           text,
@@ -1661,12 +1698,13 @@ export async function transcribeUzbekAudio(options: {
         if (status === 404 && modelName === TRANSCRIBE_MODEL) {
           continue;
         }
-        if (candidate.id && isQuotaError(status, msg)) {
-          await markGeminiKeyFailure(candidate.id, 'cooldown', 'STT limiti tugadi — keyingi kalitga o‘tildi', 60).catch(() => {});
-          await appendAgentLog(options.userId, 'WARNING', 'ai', `${candidate.label} Gemini Transcribe limiti tugadi — keyingi kalitga o‘tilmoqda.`).catch(() => {});
-        } else if (candidate.id && isInvalidKeyError(status, msg)) {
-          await markGeminiKeyFailure(candidate.id, 'invalid', 'API kalit yaroqsiz').catch(() => {});
-          await appendAgentLog(options.userId, 'ERROR', 'ai', `${candidate.label} Gemini Transcribe uchun yaroqsiz — keyingi kalitga o‘tilmoqda.`).catch(() => {});
+        const fail = await recordGeminiKeyFailure(candidate, status, msg);
+        if (fail.classified === 'quota') {
+          await appendDiagnosticLog(options.userId, 'WARNING', 'ai', `${candidate.label} (${candidate.keyMask}) STT limiti (429) — ${fail.cooldownSec}s cooldown, keyingi kalitga o‘tildi.`);
+        } else if (fail.classified === 'busy') {
+          await appendDiagnosticLog(options.userId, 'WARNING', 'ai', `${candidate.label} (${candidate.keyMask}) STT band (503) — ${fail.cooldownSec}s cooldown, keyingi kalitga o‘tildi.`);
+        } else if (fail.classified === 'invalid') {
+          await appendDiagnosticLog(options.userId, 'ERROR', 'ai', `${candidate.label} (${candidate.keyMask}) STT uchun yaroqsiz (exhausted).`);
         }
         break; // Move to next API key in pool
       } finally {
@@ -1676,7 +1714,7 @@ export async function transcribeUzbekAudio(options: {
     }
   }
 
-  return { ok: false, status: 502, message: lastError };
+  return { ok: false, status: 503, message: SERVER_BUSY_MESSAGE_UZ || lastError };
 }
 
 

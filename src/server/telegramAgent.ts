@@ -291,20 +291,33 @@ function sleep(ms: number): Promise<void> {
 function formatTelegramError(err: unknown): string {
   const raw = String((err as { errorMessage?: string; message?: string })?.errorMessage || (err as Error)?.message || err || '');
   const upper = raw.toUpperCase();
-  if (upper.includes('PHONE_NUMBER_INVALID')) return 'Telefon raqami noto‘g‘ri formatda.';
-  if (upper.includes('PHONE_CODE_INVALID')) return 'Tasdiqlash kodi noto‘g‘ri.';
+  if (upper.includes('PHONE_NUMBER_INVALID')) return 'Telefon raqami noto‘g‘ri formatda. Misol: +998 90 123 45 67';
+  if (upper.includes('PHONE_NUMBER_BANNED')) return 'Bu telefon raqami Telegram tomonidan bloklangan.';
+  if (upper.includes('PHONE_CODE_INVALID')) return 'Tasdiqlash kodi noto‘g‘ri. Qayta tekshirib kiriting.';
   if (upper.includes('PHONE_CODE_EXPIRED')) return 'Tasdiqlash kodi muddati tugagan. Qaytadan kod yuboring.';
-  if (upper.includes('PASSWORD_HASH_INVALID')) return '2 bosqichli (2FA) parol noto‘g‘ri.';
-  if (upper.includes('API_ID_INVALID')) return 'Telegram API ID yoki API Hash noto‘g‘ri.';
+  if (upper.includes('PHONE_CODE_EMPTY')) return 'Tasdiqlash kodini kiriting.';
+  if (upper.includes('PASSWORD_HASH_INVALID')) return 'Ikki bosqichli (2FA) parol noto‘g‘ri.';
+  if (upper.includes('API_ID_INVALID') || upper.includes('API_HASH_INVALID')) {
+    return 'Telegram serveri sozlamalari noto‘g‘ri. Administratorga murojaat qiling.';
+  }
   if (upper.includes('FLOOD_WAIT')) {
     const match = upper.match(/FLOOD_WAIT_(\d+)/);
-    return `Telegram cheklovi (FloodWait): ${match ? `${match[1]} soniya` : 'biroz'} kutib qayta urining.`;
+    return `Juda ko‘p urinish. ${match ? `${match[1]} soniya` : 'Biroz'} kutib qayta urining.`;
   }
   if (upper.includes('AUTH_KEY_UNREGISTERED') || upper.includes('SESSION_REVOKED')) {
-    return 'Telegram sessiyasi bekor qilingan. Qaytadan hisobga kiring.';
+    return 'Telegram sessiyasi bekor qilingan. Qaytadan ulaning.';
   }
-  if (upper.includes('TIMEOUT')) return 'Telegram serveri javob bermadi. Qayta urinib ko‘ring.';
-  return raw ? raw.slice(0, 200) : 'Telegram bilan bog‘lanishda xatolik yuz berdi.';
+  if (
+    upper.includes('TIMEOUT') ||
+    upper.includes('ECONNREFUSED') ||
+    upper.includes('ENOTFOUND') ||
+    upper.includes('NETWORK') ||
+    upper.includes('DISCONNECTED') ||
+    upper.includes('CONNECTION')
+  ) {
+    return 'Telegram serveriga ulanib bo‘lmadi. Keyinroq qayta urinib ko‘ring.';
+  }
+  return 'Telegram serveriga ulanib bo‘lmadi. Qayta urinib ko‘ring.';
 }
 
 function getTashkentMinutesNow(): number {
@@ -1075,7 +1088,7 @@ export async function startUserbot(
   if (!secrets.telegramApiId || !secrets.telegramApiHash || !secrets.telegramSession) {
     return {
       ok: false,
-      message: 'Telegram API ID, API Hash yoki sessiya kiritilmagan.',
+      message: 'Telegram ulanishi topilmadi. Telefon raqamingiz bilan qaytadan ulaning.',
     };
   }
 
@@ -1132,7 +1145,7 @@ export async function sendTelegramLoginCode(options: {
   if (!apiIdNum || !apiHash) {
     return {
       ok: false,
-      message: 'Avval Telegram API ID va API Hash ni kiriting (my.telegram.org).',
+      message: 'Telegram xizmati hali administrator tomonidan sozlanmagan. Keyinroq qayta urinib ko‘ring.',
     };
   }
 
@@ -1154,12 +1167,6 @@ export async function sendTelegramLoginCode(options: {
       apiHash,
       client,
       createdAt: Date.now(),
-    });
-
-    // Save API ID/Hash immediately so user doesn't have to re-type
-    await updateAgentSecretsForUser(options.userId, {
-      telegramApiId: String(apiIdNum),
-      telegramApiHash: apiHash,
     });
 
     return { ok: true, authSessionId, phoneMasked };

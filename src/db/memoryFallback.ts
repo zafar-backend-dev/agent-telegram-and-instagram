@@ -2,9 +2,13 @@ import { getServerConfig } from '../../const.js';
 import { INITIAL_STATE } from '../data/defaults.ts';
 import type {
   AgentChatMessage,
+  AgentConversationSession,
+  AgentMemoryRecord,
   AiProviderMode,
   DashboardState,
   GeminiKeyStatus,
+  UserAgentRecord,
+  UserTaskRecord,
 } from '../types.ts';
 
 export interface MemUser {
@@ -66,6 +70,10 @@ interface MemoryStore {
   geminiKeysByUserId: Map<number, MemGeminiKey[]>;
   statesByUserId: Map<number, DashboardState>;
   agentChatMessagesByUserId: Map<number, AgentChatMessage[]>;
+  userAgentsByUserId: Map<number, UserAgentRecord[]>;
+  agentMemoryByUserId: Map<number, AgentMemoryRecord[]>;
+  userTasksByUserId: Map<number, UserTaskRecord[]>;
+  agentConversationsByUserId: Map<number, AgentConversationSession[]>;
 }
 
 declare global {
@@ -84,7 +92,23 @@ export function getMemoryStore(): MemoryStore {
       geminiKeysByUserId: new Map(),
       statesByUserId: new Map(),
       agentChatMessagesByUserId: new Map(),
+      userAgentsByUserId: new Map(),
+      agentMemoryByUserId: new Map(),
+      userTasksByUserId: new Map(),
+      agentConversationsByUserId: new Map(),
     };
+  }
+  if (!global._agentMemoryStore.userAgentsByUserId) {
+    global._agentMemoryStore.userAgentsByUserId = new Map();
+  }
+  if (!global._agentMemoryStore.agentMemoryByUserId) {
+    global._agentMemoryStore.agentMemoryByUserId = new Map();
+  }
+  if (!global._agentMemoryStore.userTasksByUserId) {
+    global._agentMemoryStore.userTasksByUserId = new Map();
+  }
+  if (!global._agentMemoryStore.agentConversationsByUserId) {
+    global._agentMemoryStore.agentConversationsByUserId = new Map();
   }
   return global._agentMemoryStore;
 }
@@ -191,6 +215,46 @@ export function memGetAgentChatMessages(userId: number): AgentChatMessage[] {
   if (!list) {
     list = [];
     store.agentChatMessagesByUserId.set(userId, list);
+  }
+  return list;
+}
+
+export function memGetUserAgents(userId: number): UserAgentRecord[] {
+  const store = getMemoryStore();
+  let list = store.userAgentsByUserId.get(userId);
+  if (!list) {
+    list = [];
+    store.userAgentsByUserId.set(userId, list);
+  }
+  return list;
+}
+
+export function memGetAgentMemory(userId: number): AgentMemoryRecord[] {
+  const store = getMemoryStore();
+  let list = store.agentMemoryByUserId.get(userId);
+  if (!list) {
+    list = [];
+    store.agentMemoryByUserId.set(userId, list);
+  }
+  return list;
+}
+
+export function memGetUserTasks(userId: number): UserTaskRecord[] {
+  const store = getMemoryStore();
+  let list = store.userTasksByUserId.get(userId);
+  if (!list) {
+    list = [];
+    store.userTasksByUserId.set(userId, list);
+  }
+  return list;
+}
+
+export function memGetAgentConversations(userId: number): AgentConversationSession[] {
+  const store = getMemoryStore();
+  let list = store.agentConversationsByUserId.get(userId);
+  if (!list) {
+    list = [];
+    store.agentConversationsByUserId.set(userId, list);
   }
   return list;
 }
