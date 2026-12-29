@@ -512,6 +512,14 @@ export async function sendAgentChatMessage(payload: {
   message: string;
   agentMode: import('../types').AgentChatRequestMode;
   history: Array<{ role: 'user' | 'assistant'; text: string; time?: string }>;
+  customEmployee?: {
+    name: string;
+    role: string;
+    systemPrompt: string;
+    tasksSummary?: string;
+    colleaguesSummary?: string;
+    language?: string;
+  };
 }): Promise<{
   ok: boolean;
   message?: string;
@@ -541,6 +549,192 @@ export async function sendAgentChatMessage(payload: {
     return { ok: true, data: data?.data };
   } catch {
     return { ok: false, message: 'Serverga ulanib bo‘lmadi.' };
+  }
+}
+
+async function consumeSseStream(
+  res: Response,
+  onEvent: (event: string, data: Record<string, unknown>) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!res.body) throw new Error('Stream body missing');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const flushBlock = (block: string) => {
+    const lines = block.split('\n');
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    try {
+      const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      onEvent(eventName, parsed);
+    } catch {
+      // Ignore malformed chunk
+    }
+  };
+
+  while (!signal?.aborted) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let sepIdx = buffer.indexOf('\n\n');
+    while (sepIdx >= 0) {
+      const block = buffer.slice(0, sepIdx);
+      buffer = buffer.slice(sepIdx + 2);
+      if (block.trim()) flushBlock(block);
+      sepIdx = buffer.indexOf('\n\n');
+    }
+  }
+  if (buffer.trim()) flushBlock(buffer);
+}
+
+export async function streamAgentChatMessage(
+  payload: {
+    message: string;
+    agentMode: import('../types').AgentChatRequestMode;
+    history: Array<{ role: 'user' | 'assistant'; text: string; time?: string }>;
+    customEmployee?: {
+      name: string;
+      role: string;
+      systemPrompt: string;
+      tasksSummary?: string;
+      colleaguesSummary?: string;
+      language?: string;
+    };
+  },
+  callbacks: {
+    onDelta: (chunk: string, accumulated: string) => void;
+    onDone?: (meta: { reply: string; latencyMs?: number; model?: string }) => void;
+    onError?: (message: string) => void;
+  },
+  signal?: AbortSignal
+): Promise<{ ok: boolean; reply: string; message?: string }> {
+  let accumulated = '';
+  try {
+    const res = await apiFetch('/api/agent-chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) {
+      let msg = 'Agent javob bera olmadi.';
+      try {
+        const j = (await res.json()) as { message?: string };
+        if (j?.message) msg = j.message;
+      } catch {
+        // Ignore
+      }
+      callbacks.onError?.(msg);
+      return { ok: false, reply: '', message: msg };
+    }
+
+    let finalError = '';
+    await consumeSseStream(
+      res,
+      (event, data) => {
+        if (event === 'delta' && typeof data.text === 'string') {
+          accumulated += data.text;
+          callbacks.onDelta(data.text, accumulated);
+        } else if (event === 'done') {
+          const reply = typeof data.reply === 'string' && data.reply.trim() ? data.reply.trim() : accumulated.trim();
+          accumulated = reply;
+          callbacks.onDone?.({
+            reply,
+            latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined,
+            model: typeof data.model === 'string' ? data.model : undefined,
+          });
+        } else if (event === 'error') {
+          finalError = typeof data.message === 'string' ? data.message : 'Xatolik yuz berdi.';
+          callbacks.onError?.(finalError);
+        }
+      },
+      signal
+    );
+
+    if (finalError && !accumulated.trim()) {
+      return { ok: false, reply: '', message: finalError };
+    }
+    return { ok: true, reply: accumulated.trim() };
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
+      return { ok: Boolean(accumulated.trim()), reply: accumulated.trim() };
+    }
+    const msg = 'Serverga ulanib bo‘lmadi.';
+    callbacks.onError?.(msg);
+    return { ok: false, reply: accumulated.trim(), message: msg };
+  }
+}
+
+export async function streamAgentSpeechPcm(
+  payload: {
+    text: string;
+    agentId: import('../types').AgentPersonaId;
+    voice?: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+  },
+  callbacks: {
+    onPcmChunk: (base64Pcm: string, sampleRate: number) => void;
+    onError?: (message: string) => void;
+  },
+  signal?: AbortSignal
+): Promise<{ ok: boolean; chunksReceived: number; message?: string }> {
+  let chunksReceived = 0;
+  try {
+    const res = await apiFetch('/api/agent-chat/tts/live', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) {
+      let msg = 'Ovoz oqimi ochilmadi.';
+      try {
+        const j = (await res.json()) as { message?: string };
+        if (j?.message) msg = j.message;
+      } catch {
+        // Ignore
+      }
+      callbacks.onError?.(msg);
+      return { ok: false, chunksReceived: 0, message: msg };
+    }
+
+    let errMsg = '';
+    await consumeSseStream(
+      res,
+      (event, data) => {
+        if (event === 'pcm' && typeof data.data === 'string') {
+          chunksReceived += 1;
+          const sr = typeof data.sampleRate === 'number' ? data.sampleRate : 24000;
+          callbacks.onPcmChunk(data.data, sr);
+        } else if (event === 'error') {
+          errMsg = typeof data.message === 'string' ? data.message : 'TTS oqim xatoligi.';
+          callbacks.onError?.(errMsg);
+        }
+      },
+      signal
+    );
+
+    if (chunksReceived === 0) {
+      return { ok: false, chunksReceived: 0, message: errMsg || 'Bo‘sh audio oqim.' };
+    }
+    return { ok: true, chunksReceived };
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
+      return { ok: chunksReceived > 0, chunksReceived };
+    }
+    const msg = 'Live TTS serveriga ulanib bo‘lmadi.';
+    callbacks.onError?.(msg);
+    return { ok: false, chunksReceived, message: msg };
   }
 }
 

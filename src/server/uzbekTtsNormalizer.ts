@@ -266,35 +266,50 @@ export function normalizeUzbekForTts(
 }
 
 /**
- * Builds native Tashkent Uzbek phonetic & prosodic style instructions for Gemini 3.8 TTS.
+ * Builds elite native Uzbek phonetic, character, and prosodic style instructions for Gemini 3.8 TTS.
  */
 export function buildUzbekSpeechStyle(text: string, agentId: UzbekAgentId): string {
   const personaTone: Record<UzbekAgentId, string> = {
-    commander: 'calm, confident, warm executive male voice',
-    analyst: 'clear, articulate, friendly female analyst voice',
-    scout: 'lively, approachable, attentive male voice',
-    sentinel: 'composed, crisp, trustworthy female voice',
+    commander:
+      'warm, pleasant, intelligent, confident, calm, respectful, deep and moderately resonant naturally masculine voice of a highly educated Uzbek executive assistant in a premium corporate office',
+    scout:
+      'warm, capable, naturally masculine, confident yet approachable educated Uzbek specialist voice, friendly without sounding overly cheerful',
+    analyst:
+      'warm, intelligent, calm, articulate, respectful educated native Uzbek female executive analyst voice in a modern corporate office',
+    sentinel:
+      'composed, crisp, calm, confident, trustworthy educated native Uzbek female specialist voice',
   };
 
+  const hasGreeting = /assalomu alaykum|xush kelibsiz|yaxshimisiz|labbay|salom/i.test(text);
   const hasQuestion = /\?/.test(text);
-  const hasExclamation = /!/.test(text);
-  const hasGreeting = /assalomu alaykum|xush kelibsiz|yaxshimisiz/i.test(text);
+  const hasConfirm = /albatta|xoʻp boʻladi|tushundim|tekshirib chiqaman|bajaraman/i.test(text);
+  const hasReport = /hisobot|tayyor|natija|bajarildi|statistika|tahlil/i.test(text);
+  const hasWarning = /diqqat|xatolik|muammo|ogohlantirish|kechikish|tugadi|xavf/i.test(text);
+  const hasSuccess = /tabriklayman|muvaffaqiyatli|ajoyib|aʼlo|zoʻr|oshdi/i.test(text);
 
-  const intonationParts: string[] = [];
-  if (hasGreeting) intonationParts.push('warm welcoming greeting intonation');
-  if (hasQuestion) intonationParts.push('natural rising Uzbek interrogative intonation on questions');
-  if (hasExclamation) intonationParts.push('gentle cheerful emphasis on exclamations');
-  if (intonationParts.length === 0) {
-    intonationParts.push('conversational explanatory cadence with varied pitch, never monotone');
+  const emotionCues: string[] = [];
+  if (hasGreeting) emotionCues.push('Greeting: warm, calm and genuinely respectful');
+  if (hasReport) emotionCues.push('Reporting: confident, clear and composed');
+  if (hasConfirm) emotionCues.push('Confirming tasks: professional, concise and reassuring');
+  if (hasWarning) emotionCues.push('Warning: serious, focused and attentive');
+  if (hasSuccess) emotionCues.push('Success: naturally pleased without exaggerated enthusiasm');
+  if (hasQuestion) emotionCues.push('Asking questions: polite, curious with natural rising Uzbek interrogative intonation');
+  if (emotionCues.length === 0) {
+    emotionCues.push('Explaining: calm, intelligent, natural conversational cadence with realistic variation, never monotone');
   }
 
   return [
-    'Speak in authentic, natural Uzbek (Latin-script Uzbek), using a native urban Tashkent Uzbek accent. Do not use a Russian, English, Turkish, or other foreign accent.',
-    'Pronounce every Uzbek phoneme accurately. Clearly distinguish Q from K, X from H, O from Oʻ, and G from Gʻ.',
-    'Use natural Uzbek conversational rhythm, stress, intonation, connected speech and realistic pauses.',
-    'Speak as a real Uzbek person would in everyday conversation. Avoid robotic delivery, exaggerated articulation, unnatural pauses, monotone speech and foreign-language phonetic patterns.',
-    'Preserve the exact meaning of the input. Do not translate, paraphrase or omit words.',
-    'Use natural Uzbek pronunciation for numbers, dates, currency, names and technical terms.',
-    `Persona tone: ${personaTone[agentId]}. Context prosody: ${intonationParts.join(', ')}.`,
+    'You are a professional native Uzbek speaker and an elite-quality voice actor for an advanced AI virtual office assistant.',
+    'YOUR PRIMARY LANGUAGE IS PURE, STANDARD UZBEK (OʻZBEK TILI), using the Latin alphabet and authentic Uzbek pronunciation.',
+    'Speak with a completely natural native Uzbek accent like an educated native Uzbek speaker from Uzbekistan using modern standard literary Uzbek (native urban Tashkent Uzbek accent).',
+    'STRICT REQUIREMENTS: Never sound Russian. Never sound Turkish. Never use an English accent. Never mix foreign pronunciation patterns into Uzbek words. Never pronounce Uzbek words using Russian phonetics. Never use artificial or robotic pronunciation. Do not exaggerate regional dialects.',
+    'Pay special attention to these Uzbek letters and sounds: Oʻ, Gʻ, Q, X, H, SH, CH, NG. Clearly distinguish Q from K, X from H, O from Oʻ, and G from Gʻ.',
+    'Use authentic Uzbek vowel and consonant articulation, correct word stress, natural sentence rhythm, connected speech, smooth word transitions, natural breathing patterns and realistic pauses.',
+    'Avoid excessively slow or excessively fast speech, monotonous delivery, artificial enthusiasm, exaggerated dramatic acting, submissive theatrical tone or mechanical sentence endings.',
+    'Communicate respectfully and professionally as if speaking face-to-face with the company owner (xoʻjayin).',
+    'Do not translate, paraphrase or omit words. Do not read punctuation marks aloud. Read numbers, dates, abbreviations and technical terms naturally in Uzbek.',
+    'The highest priority is authentic Uzbek pronunciation, natural intonation, clear articulation and human-like speech.',
+    `Voice character: ${personaTone[agentId]}.`,
+    `Situational emotional expression: ${emotionCues.join('; ')}.`,
   ].join(' ');
 }

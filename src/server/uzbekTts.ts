@@ -30,7 +30,7 @@ export const AGENT_VOICE_MAP: Record<UzbekAgentId, TtsVoiceName> = {
 };
 
 export const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
-export const TTS_LANG_VERSION = 'uz-UZ-tashkent-v2';
+export const TTS_LANG_VERSION = 'uz-UZ-native-elite-v3';
 
 const UPSTREAM_TIMEOUT_MS = 25_000;
 const MAX_TRANSIENT_RETRIES = 2;
@@ -1356,3 +1356,166 @@ export async function synthesizeUzbekSpeechWithFailover(options: {
     wavMeta: inspectWavMetadata(audioBase64),
   };
 }
+
+/**
+ * Low-latency live PCM streaming for Uzbek Neural TTS (`audio/l16`, 24kHz, mono, 16-bit LE).
+ * Emits raw PCM base64 chunks as soon as Gemini produces them; hits cache instantaneously when warm.
+ */
+export async function streamUzbekSpeechPcm(options: {
+  userId: number;
+  text: string;
+  agentId: UzbekAgentId;
+  voiceOverride?: string;
+  signal?: AbortSignal;
+  onPcmChunk: (base64Pcm: string) => void;
+}): Promise<
+  | { ok: true; voice: TtsVoiceName; model: string; cacheHit: boolean; latencyMs: number }
+  | { ok: false; status: number; message: string }
+> {
+  const start = performance.now();
+  const normalizedText = normalizeUzbekForTts(options.text);
+  if (!normalizedText) {
+    return { ok: false, status: 400, message: 'Ovozga aylantirish uchun matn bo‘sh.' };
+  }
+
+  const voice = resolveVoice(options.agentId, options.voiceOverride);
+  const style = buildUzbekSpeechStyle(normalizedText, options.agentId);
+  const cacheKey = buildTtsCacheKey({
+    userId: options.userId,
+    normalizedText,
+    voice,
+    style,
+  });
+
+  // 1) Serve cached audio immediately as raw PCM (strip 44-byte RIFF header)
+  const cached = getCachedTtsAudio(cacheKey, options.userId);
+  if (cached) {
+    const wavBuf = Buffer.from(cached.audioBase64, 'base64');
+    const parsed = parseWavPcm(wavBuf);
+    const pcmBuf = parsed ? parsed.pcmData : wavBuf.subarray(Math.min(44, wavBuf.length));
+    if (pcmBuf.length > 0 && !options.signal?.aborted) {
+      // Slice into manageable SSE chunks (~48KB ≈ 1s @ 24kHz 16-bit mono)
+      const sliceSize = 48_000;
+      for (let off = 0; off < pcmBuf.length; off += sliceSize) {
+        if (options.signal?.aborted) break;
+        options.onPcmChunk(pcmBuf.subarray(off, off + sliceSize).toString('base64'));
+      }
+      return {
+        ok: true,
+        voice: cached.voice,
+        model: cached.model,
+        cacheHit: true,
+        latencyMs: 0,
+      };
+    }
+  }
+
+  // 2) Gather rotating keys + env fallback
+  const keys = await listGeminiKeysDecrypted(options.userId);
+  const now = Date.now();
+  const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
+  const readyKeys = enabledKeys.filter(
+    (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
+  );
+  const envKey = getServerConfig().keys.geminiApiKey;
+  const candidates: Array<{ id?: number; label: string; apiKey: string }> = [
+    ...readyKeys.map((k) => ({ id: k.id, label: `${k.label} (${k.keyMask})`, apiKey: k.apiKey })),
+  ];
+  if (candidates.length === 0 && envKey) {
+    candidates.push({ label: 'Server GEMINI_API_KEY', apiKey: envKey });
+  }
+  if (candidates.length === 0) {
+    return { ok: false, status: 400, message: 'Faol Gemini API kaliti topilmadi.' };
+  }
+
+  try {
+    await acquireUserSlot(options.userId, options.signal);
+  } catch {
+    return { ok: false, status: 499, message: 'So‘rov bekor qilindi.' };
+  }
+
+  try {
+    for (const candidate of candidates) {
+      if (options.signal?.aborted) return { ok: false, status: 499, message: 'Bekor qilindi.' };
+      const pcmBuffers: Buffer[] = [];
+      let emitted = false;
+      try {
+        const audioAi = getAudioAiClient(candidate.apiKey);
+        const stream = await audioAi.interactions.create({
+          model: TTS_MODEL,
+          input: [
+            {
+              type: 'text',
+              text: normalizedText,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style,
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [{ language: 'uz-UZ', voice }],
+          },
+          stream: true,
+          store: false,
+        } as unknown as Parameters<typeof audioAi.interactions.create>[0]);
+
+        for await (const event of stream as AsyncIterable<{
+          event_type?: string;
+          delta?: { type?: string; data?: string };
+        }>) {
+          if (options.signal?.aborted) break;
+          if (event?.event_type === 'step.delta' && event?.delta?.type === 'audio' && event.delta.data) {
+            emitted = true;
+            pcmBuffers.push(Buffer.from(event.delta.data, 'base64'));
+            options.onPcmChunk(event.delta.data);
+          }
+        }
+
+        if (pcmBuffers.length > 0) {
+          const fullPcm = Buffer.concat(pcmBuffers);
+          const wav = buildWavFromPcm(fullPcm, 24000, 1, 16);
+          const audioBase64 = wav.toString('base64');
+          setCachedTtsAudio({
+            key: cacheKey,
+            userId: options.userId,
+            audioBase64,
+            mimeType: 'audio/wav',
+            model: TTS_MODEL,
+            voice,
+            normalizedText,
+            style,
+            keyLabel: candidate.label,
+            wavMeta: inspectWavMetadata(audioBase64),
+          });
+          if (candidate.id) await markGeminiKeySuccess(candidate.id).catch(() => {});
+          return {
+            ok: true,
+            voice,
+            model: TTS_MODEL,
+            cacheHit: false,
+            latencyMs: Math.round(performance.now() - start),
+          };
+        }
+      } catch (err) {
+        const msg = String((err as { message?: string })?.message || err || 'TTS error');
+        const status = Number((err as { status?: number })?.status || 0);
+        if (emitted) {
+          return { ok: false, status: 502, message: msg.slice(0, 180) };
+        }
+        if (candidate.id && isQuotaError(status, msg)) {
+          await markGeminiKeyFailure(candidate.id, 'cooldown', 'TTS limiti tugadi', 60).catch(() => {});
+        } else if (candidate.id && isInvalidKeyError(status, msg)) {
+          await markGeminiKeyFailure(candidate.id, 'invalid', 'API kalit yaroqsiz').catch(() => {});
+        }
+      }
+    }
+    return { ok: false, status: 502, message: 'Live Uzbek TTS oqimini ochib bo‘lmadi.' };
+  } finally {
+    releaseUserSlot(options.userId);
+  }
+}
+

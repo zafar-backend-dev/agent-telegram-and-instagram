@@ -30,6 +30,14 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
+      const agentsDir = path.join(distDir, 'agents');
+      if (fs.existsSync(agentsDir)) {
+        app.use('/agents', express.static(agentsDir, { maxAge: '7d', immutable: true }));
+      }
+      const dracoDir = path.join(distDir, 'draco');
+      if (fs.existsSync(dracoDir)) {
+        app.use('/draco', express.static(dracoDir, { maxAge: '30d', immutable: true }));
+      }
       app.use(express.static(distDir));
       app.get('*', (_req: Request, res: Response) => {
         res.sendFile(path.join(distDir, 'index.html'));

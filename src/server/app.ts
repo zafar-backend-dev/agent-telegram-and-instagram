@@ -43,10 +43,15 @@ import {
   updateAgentSecretsForUser,
   updateGeminiKeyForUser,
 } from '../db/agentSecrets.ts';
-import { callSingleGeminiKey, generateAiReplyWithFailover } from './aiRouter.ts';
+import {
+  callSingleGeminiKey,
+  generateAiReplyWithFailover,
+  streamAiReplyWithFailover,
+} from './aiRouter.ts';
 import {
   ALLOWED_TTS_VOICES,
   planUzbekSpeech,
+  streamUzbekSpeechPcm,
   synthesizeUzbekSpeechChunk,
   synthesizeUzbekSpeechWithFailover,
 } from './uzbekTts.ts';
@@ -1490,6 +1495,14 @@ export function createApiApp(): express.Express {
         message?: unknown;
         agentMode?: unknown;
         history?: unknown;
+        customEmployee?: {
+          name?: unknown;
+          role?: unknown;
+          systemPrompt?: unknown;
+          tasksSummary?: unknown;
+          colleaguesSummary?: unknown;
+          language?: unknown;
+        };
       };
 
       const message = typeof body.message === 'string' ? body.message.trim().slice(0, 1500) : '';
@@ -1532,7 +1545,38 @@ export function createApiApp(): express.Express {
         picture,
       });
 
-      const systemPrompt = buildAgentPersonaPrompt(activeAgent, contextText);
+      const baseSystemPrompt = buildAgentPersonaPrompt(activeAgent, contextText);
+      const customEmp = body.customEmployee;
+      let systemPrompt = baseSystemPrompt;
+      if (customEmp && typeof customEmp === 'object') {
+        const empName = typeof customEmp.name === 'string' ? customEmp.name.trim().slice(0, 60) : '';
+        const empRole = typeof customEmp.role === 'string' ? customEmp.role.trim().slice(0, 80) : '';
+        const empPrompt =
+          typeof customEmp.systemPrompt === 'string' ? customEmp.systemPrompt.trim().slice(0, 900) : '';
+        const empTasks =
+          typeof customEmp.tasksSummary === 'string' ? customEmp.tasksSummary.trim().slice(0, 900) : '';
+        const empColleagues =
+          typeof customEmp.colleaguesSummary === 'string' ? customEmp.colleaguesSummary.trim().slice(0, 300) : '';
+        const empLang = typeof customEmp.language === 'string' ? customEmp.language.trim().slice(0, 8) : 'uz';
+        const langName =
+          empLang === 'tr' ? 'Turkish' : empLang === 'ru' ? 'Russian' : empLang === 'en' ? 'English' : 'Uzbek (Latin)';
+        if (empName) {
+          systemPrompt = [
+            `SEN HOZIR AGENT AI VIRTUAL OFISIDAGI XODIMSAN:`,
+            `Ism: ${empName}`,
+            empRole ? `Lavozim: ${empRole}` : '',
+            empPrompt ? `Rol ko‘rsatmasi: ${empPrompt}` : '',
+            empColleagues ? `Jamoadoshlar: ${empColleagues}` : '',
+            empTasks ? `Bugungi ofis vazifalari:\n${empTasks}` : '',
+            empLang === 'uz'
+              ? `Til va uslub: faqat sof, adabiy o‘zbek tilida (lotin yozuvida) tabiiy va hurmatli ohangda javob ber ("Labbay, xo‘jayin!", "Albatta, xo‘jayin.", "Xo‘p bo‘ladi.", "Sizning topshirig‘ingizni tushundim.", "Hozir tekshirib chiqaman.", "Hisobot tayyor, xo‘jayin.", "Yana qanday yordam bera olaman?" kabi iboralardan vaziyatga qarab foydalan). Ruscha yoki turkcha so‘zlar va ortiqcha markdown belgilarsiz, ovozli o‘qishga qulay 1-3 ravon jumla yoz.`
+              : `Javob tili: ${langName}. Qisqa, tabiiy, insoniy, ovozli o‘qishga qulay 1-3 jumla yoz (ortiqcha markdown belgilarisiz).`,
+            `\n--- Tizim holati (ma’lumot uchun) ---\n${contextText}`,
+          ]
+            .filter(Boolean)
+            .join('\n');
+        }
+      }
 
       // Strictly use the rotating Gemini API key pool from Settings for reporting
       const aiResult = await generateAiReplyWithFailover({
@@ -1628,6 +1672,248 @@ export function createApiApp(): express.Express {
       });
     } catch (error) {
       sendDbError(res, error);
+    }
+  });
+
+  // Real-time SSE streaming chat endpoint (near-zero first-token latency, human conversational tone)
+  app.post('/api/agent-chat/stream', requireAuth, async (req: AuthRequest, res: Response) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+
+    try {
+      const { userId, uid, email, displayName, picture } = await resolveAuthUser(req);
+      const body = (req.body || {}) as {
+        message?: unknown;
+        agentMode?: unknown;
+        history?: unknown;
+        customEmployee?: {
+          name?: unknown;
+          role?: unknown;
+          systemPrompt?: unknown;
+          tasksSummary?: unknown;
+          colleaguesSummary?: unknown;
+          language?: unknown;
+        };
+      };
+
+      const message = typeof body.message === 'string' ? body.message.trim().slice(0, 1500) : '';
+      if (!message) {
+        res.status(400).json({ ok: false, message: 'Savol matnini kiriting.' });
+        return;
+      }
+
+      const rawMode = typeof body.agentMode === 'string' ? body.agentMode : 'auto';
+      const agentMode: AgentChatRequestMode =
+        rawMode === 'commander' ||
+        rawMode === 'analyst' ||
+        rawMode === 'scout' ||
+        rawMode === 'sentinel'
+          ? rawMode
+          : 'auto';
+
+      const history: ConversationMessage[] = Array.isArray(body.history)
+        ? body.history
+            .filter(
+              (item): item is { role?: unknown; text?: unknown; time?: unknown } =>
+                Boolean(item && typeof item === 'object')
+            )
+            .slice(-12)
+            .map((item, idx): ConversationMessage => ({
+              id: `hist-${idx}`,
+              role: item.role === 'assistant' ? 'assistant' : 'user',
+              text: typeof item.text === 'string' ? item.text.trim().slice(0, 800) : '',
+              time: typeof item.time === 'string' ? item.time.slice(0, 20) : '',
+            }))
+            .filter((item) => Boolean(item.text))
+        : [];
+
+      const activeAgent = resolveSpecialistAgent(agentMode, message);
+      const { contextText } = await buildLiveAgentContext({
+        userId,
+        uid,
+        email,
+        displayName,
+        picture,
+      });
+
+      const customEmp = body.customEmployee;
+      const empName =
+        customEmp && typeof customEmp.name === 'string'
+          ? customEmp.name.trim().slice(0, 60)
+          : 'Javlon';
+      const empRole =
+        customEmp && typeof customEmp.role === 'string'
+          ? customEmp.role.trim().slice(0, 80)
+          : 'Rahbar';
+      const empPrompt =
+        customEmp && typeof customEmp.systemPrompt === 'string'
+          ? customEmp.systemPrompt.trim().slice(0, 900)
+          : '';
+      const empTasks =
+        customEmp && typeof customEmp.tasksSummary === 'string'
+          ? customEmp.tasksSummary.trim().slice(0, 600)
+          : '';
+      const empLang =
+        customEmp && typeof customEmp.language === 'string'
+          ? customEmp.language.trim().slice(0, 8)
+          : 'uz';
+      const isJavlon = empName.toLowerCase().includes('javlon') || activeAgent === 'commander';
+
+      const systemPrompt = [
+        `Sen AGENT AI virtual ofisidagi haqiqiy xodimsan. Isming: ${empName}. Lavoziming: ${empRole}.`,
+        empPrompt ? `Shaxsiyating va vazifang: ${empPrompt}` : '',
+        isJavlon
+          ? `Muhim: hozircha Telegram xabarlariga to‘liq javob beradigan YAGONA faol agent sensan (Javlon).`
+          : `Muhim: hozircha sening tashqi vazifang (Telegram, reklama, server) yo‘q — sen faqat ofisda o‘z stolingda o‘tirib ishlayapsan. Foydalanuvchi tashqi vazifa haqida so‘rasa, samimiy qilib hozircha Telegramga faqat Javlon javob berayotganini ayt.`,
+        empTasks ? `Bugungi vazifalar:\n${empTasks}` : '',
+        empLang === 'uz'
+          ? `GAPIRISH USLUBI (Juda muhim):
+- Haqiqiy tirik odamdek, samimiy, tabiiy va jonli suhbatdosh ohangda gapir — robotga o‘xshash quruq shablonlar, ro‘yxatlar, yulduzcha (*) yoki markdown belgilarini UMUMAN ishlatma.
+- Faqat sof, ravon adabiy o‘zbek tilida (lotin yozuvida) yoz.
+- Ovozli o‘qishga qulay, qisqa va mazmunli 1–2 (ko‘pi bilan 3) tabiiy jumla bilan javob ber.
+- Foydalanuvchi — kompaniya egasi ("xo‘jayin"). Hurmat bilan, lekin iliq va erkin gaplash.`
+          : `Speak naturally like a real friendly human teammate in 1–2 concise sentences with zero markdown or robotic templates.`,
+        isJavlon ? `\n--- Hozirgi Telegram va tizim holati ---\n${contextText.slice(0, 2600)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const sendEvent = (event: string, data: unknown) => {
+        if (res.writableEnded || abortController.signal.aborted) return;
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      sendEvent('meta', { agentId: activeAgent, employeeName: empName });
+
+      const aiResult = await streamAiReplyWithFailover({
+        userId,
+        uid,
+        systemPrompt,
+        history,
+        userMessage: message,
+        signal: abortController.signal,
+        onDelta: (chunk) => sendEvent('delta', { text: chunk }),
+      });
+
+      const nowLabel = new Intl.DateTimeFormat('uz-UZ', {
+        timeZone: 'Asia/Tashkent',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }).format(new Date());
+
+      await appendAgentChatMessageForUser(userId, {
+        id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        role: 'user',
+        text: message,
+        timestamp: nowLabel,
+        agentId: activeAgent,
+      }).catch(() => {});
+
+      if (!aiResult.ok) {
+        sendEvent('error', { message: aiResult.message });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      await appendAgentChatMessageForUser(userId, {
+        id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        role: 'assistant',
+        text: aiResult.text,
+        timestamp: nowLabel,
+        agentId: activeAgent,
+        provider: aiResult.provider,
+        model: aiResult.model,
+        keyLabel: aiResult.keyLabel,
+        latencyMs: aiResult.latencyMs,
+        skippedAttempts: aiResult.skippedAttempts,
+      }).catch(() => {});
+
+      sendEvent('done', {
+        reply: aiResult.text,
+        agentId: activeAgent,
+        latencyMs: aiResult.latencyMs,
+        model: aiResult.model,
+      });
+      if (!res.writableEnded) res.end();
+    } catch (error) {
+      if (!res.headersSent) {
+        sendDbError(res, error);
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      res.off('close', onClose);
+    }
+  });
+
+  // Ultra-low-latency raw PCM streaming endpoint for instant native Uzbek TTS playback
+  app.post('/api/agent-chat/tts/live', requireAuth, async (req: AuthRequest, res: Response) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const text = typeof body.text === 'string' ? body.text.trim().slice(0, 1200) : '';
+      if (!text) {
+        res.status(400).json({ ok: false, message: 'Matn bo‘sh.' });
+        return;
+      }
+      const { agentId, voiceOverride } = parseTtsAgentAndVoice(body);
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const sendEvent = (event: string, data: unknown) => {
+        if (res.writableEnded || abortController.signal.aborted) return;
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const streamRes = await streamUzbekSpeechPcm({
+        userId,
+        text,
+        agentId,
+        voiceOverride,
+        signal: abortController.signal,
+        onPcmChunk: (base64Pcm) => {
+          sendEvent('pcm', { data: base64Pcm, sampleRate: 24000 });
+        },
+      });
+
+      if (!streamRes.ok) {
+        sendEvent('error', { message: streamRes.message });
+      } else {
+        sendEvent('done', {
+          voice: streamRes.voice,
+          model: streamRes.model,
+          cacheHit: streamRes.cacheHit,
+          latencyMs: streamRes.latencyMs,
+        });
+      }
+      if (!res.writableEnded) res.end();
+    } catch (error) {
+      if (!res.headersSent) {
+        sendDbError(res, error);
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      res.off('close', onClose);
     }
   });
 

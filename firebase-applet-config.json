@@ -3,6 +3,7 @@
   "appId": "1:150220463229:web:334b4242625c9a6a00a514",
   "apiKey": "AIzaSyBOYJmi34qMOAvcieSe9EEPbLu-s330QTE",
   "authDomain": "noted-silo-w4flp.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-agenttelegramand-d8882371-3c01-4403-bd3c-f32953ed1ad5",
   "storageBucket": "noted-silo-w4flp.firebasestorage.app",
   "messagingSenderId": "150220463229",
   "measurementId": "",

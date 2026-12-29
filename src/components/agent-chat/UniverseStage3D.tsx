@@ -146,13 +146,23 @@ export const UniverseStage3D: React.FC<UniverseStage3DProps> = ({
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
 
+    let resizeRaf = 0;
+    let lastW = Math.max(host.clientWidth, 1);
+    let lastH = Math.max(host.clientHeight, 1);
     const onResize = () => {
-      if (!host) return;
-      const w = Math.max(host.clientWidth, 1);
-      const h = Math.max(host.clientHeight, 1);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (!alive || !host) return;
+        const w = Math.max(host.clientWidth, 1);
+        const h = Math.max(host.clientHeight, 1);
+        if (w === lastW && h === lastH) return;
+        lastW = w;
+        lastH = h;
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+      });
     };
     const ro = new ResizeObserver(onResize);
     ro.observe(host);
@@ -239,6 +249,7 @@ export const UniverseStage3D: React.FC<UniverseStage3DProps> = ({
     return () => {
       alive = false;
       cancelAnimationFrame(rafId);
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
       ro.disconnect();
       window.removeEventListener('pointermove', onPointerMove);
       geometry.dispose();

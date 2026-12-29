@@ -44,6 +44,7 @@ import { ReportView } from './views/ReportView';
 import { AgentChatView } from './views/AgentChatView';
 import { DatabaseView } from './views/DatabaseView';
 import { SettingsView } from './views/SettingsView';
+import { preloadAgentModels } from './components/virtual-office/gltfAssetLoader';
 
 const VALID_MENTION_RULES = new Set<MentionRule>([
   'mention_only',
@@ -158,13 +159,17 @@ function AppLayout({
     if (parts.length === 0) return ['Bosh sahifa'];
     if (parts[0] === 'agent-chat') {
       const agentLabels: Record<string, string> = {
-        commander: 'Farhod Karimov',
-        analyst: 'Shaxnoza Rahimova',
-        scout: 'Diyorbek Aliev',
-        sentinel: 'Madina Umarova',
+        javlon: 'Javlon',
+        madina: 'Madina',
+        sardor: 'Sardor',
+        aziz: 'Aziz',
+        commander: 'Javlon',
+        analyst: 'Madina',
+        sentinel: 'Sardor',
+        scout: 'Aziz',
       };
       const agentLabel = parts[1] ? agentLabels[parts[1]] : undefined;
-      return agentLabel ? ['Agent Chat', agentLabel] : ['Agent Chat'];
+      return agentLabel ? ['AGENT Virtual Office', agentLabel] : ['AGENT Virtual Office'];
     }
     const match = NAV_ITEMS.find(
       (i) => i.path !== '/' && pathname.startsWith(`/${i.path.split('/')[1]}`)
@@ -258,15 +263,21 @@ function AppLayout({
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto overflow-x-hidden print:overflow-visible">
-          <main
-            className={`mx-auto w-full px-4 py-7 transition-all duration-200 sm:px-6 lg:px-8 lg:py-8 ${
-              sidebarCollapsed ? 'max-w-[1440px]' : 'max-w-[1320px]'
-            }`}
-          >
+        {pathname.startsWith('/agent-chat') ? (
+          <div className="relative h-[calc(100vh-4rem)] w-full flex-1 overflow-hidden">
             <Outlet />
-          </main>
-        </div>
+          </div>
+        ) : (
+          <div className="flex-1 overflow-y-auto overflow-x-hidden print:overflow-visible">
+            <main
+              className={`mx-auto w-full px-4 py-7 transition-all duration-200 sm:px-6 lg:px-8 lg:py-8 ${
+                sidebarCollapsed ? 'max-w-[1440px]' : 'max-w-[1320px]'
+              }`}
+            >
+              <Outlet />
+            </main>
+          </div>
+        )}
       </div>
 
       <ToastStack toasts={toasts} onDismiss={onDismissToast} />
@@ -335,6 +346,20 @@ export default function App() {
   const [refreshingMemory, setRefreshingMemory] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const hydratedFromServerRef = useRef(false);
+
+  // Preload the 4 compressed 3D agent models once right after initial paint
+  useEffect(() => {
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(() => preloadAgentModels(), { timeout: 600 });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(() => preloadAgentModels(), 180);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const applyTelegramProfilePatch = useCallback(
     (

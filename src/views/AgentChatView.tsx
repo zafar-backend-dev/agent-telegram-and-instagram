@@ -1,952 +1,1096 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { NavLink, useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
+import type { AgentChatSnapshot } from '../types';
+import { fetchAgentChatContext, streamAgentChatMessage } from '../services/api';
+import { VirtualOffice3D } from '../components/virtual-office/VirtualOffice3D';
+import { PhotorealOfficeStage } from '../components/virtual-office/PhotorealOfficeStage';
 import {
-  Activity,
-  ArrowLeft,
-  CheckCircle2,
-  Clock,
-  MessageSquare,
-  PanelRightOpen,
-  RefreshCw,
-  Shield,
-  Users,
-} from 'lucide-react';
-import type {
-  AgentChatMessage,
-  AgentChatSnapshot,
-  AgentPersonaId,
-  GeminiKeyItem,
-} from '../types';
-import { useAuth } from '../context/AuthContext';
+  VirtualOfficeHUD,
+  type DockSection,
+  type WeatherInfo,
+} from '../components/virtual-office/VirtualOfficeHUD';
 import {
-  clearAgentChatMessages,
-  fetchAgentChatContext,
-  fetchAgentChatMessages,
-  formatUptime,
-  nowTimeString,
-  sendAgentChatMessage,
-} from '../services/api';
+  AgentsAdminModal,
+  AnalyticsModal,
+  HistoryChatModal,
+  NotificationsPopover,
+  SettingsModal,
+  TasksModal,
+} from '../components/virtual-office/OfficeModals';
 import {
-  type TtsPlayerSnapshot,
-  sharedTtsPlayer,
-} from '../services/ttsPlayer';
-import type { ToastItem } from '../components/ui/Controls';
+  getCommandAckReply,
+  matchCalledEmployee,
+  parseEmployeeCommand,
+  speakEmployeeText,
+  startSpeechListener,
+  type EmployeePhysicalCommand,
+  type SpeechRecHandle,
+} from '../components/virtual-office/officeVoice';
 import {
-  ACTIVITY_LABELS,
-  type AgentActivityState,
-  HUB_UNIVERSE_BACKDROP,
-  UNIVERSE_AGENTS,
-  UNIVERSE_AGENT_MAP,
-  createEmptyAgentThreads,
-  detectMentionedAgents,
-  groupMessagesByAgent,
-  isAgentPersonaId,
-} from '../components/agent-chat/agents';
-import { UniverseStage3D } from '../components/agent-chat/UniverseStage3D';
-import { AgentCardStrip } from '../components/agent-chat/AgentCardStrip';
-import {
-  type ComposerAttachment,
-  HologramChatPanel,
-} from '../components/agent-chat/HologramChatPanel';
-import {
-  type PreferredVoiceSetting,
-  UzbekVoiceLabModal,
-} from '../components/agent-chat/UzbekVoiceLabModal';
-import '../components/agent-chat/agentChat.css';
+  AVATAR_POOL,
+  DEFAULT_SETTINGS,
+  GREETING_BY_LANG,
+  INITIAL_COLLOQUIES,
+  INITIAL_EMPLOYEES,
+  INITIAL_NOTIFICATIONS,
+  INITIAL_TASKS,
+  buildLocalGreetingReply,
+  formatOfficeTime,
+  type ColleagueDialogue,
+  type EmployeeActivity,
+  type EmployeePosture,
+  type OfficeChatMessage,
+  type OfficeNotification,
+  type OfficeSettings,
+  type OfficeTask,
+  type VirtualEmployee,
+} from '../components/virtual-office/types';
 
-export function AgentChatView({
-  onNotify,
-}: {
-  onNotify: (tone: ToastItem['tone'], message: string) => void;
-}) {
-  const { user } = useAuth();
+interface AgentChatViewProps {
+  onNotify?: (tone: 'success' | 'error' | 'info', message: string) => void;
+}
+
+const STORAGE_KEYS = {
+  employees: 'agent_vo_employees_v5',
+  tasks: 'agent_vo_tasks_v2',
+  messages: 'agent_vo_messages_v1',
+  colleagueLogs: 'agent_vo_colleagues_v1',
+  notifications: 'agent_vo_notifications_v1',
+  settings: 'agent_vo_settings_v2',
+};
+
+function readJsonStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as T;
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function hydrateEmployees(): VirtualEmployee[] {
+  const saved = readJsonStorage<VirtualEmployee[] | null>(STORAGE_KEYS.employees, null);
+  if (!Array.isArray(saved) || saved.length === 0) return INITIAL_EMPLOYEES;
+
+  const baseById = new Map(INITIAL_EMPLOYEES.map((e) => [e.id, e]));
+  return saved.slice(0, 10).map((emp, idx) => {
+    const fresh = baseById.get(emp.id);
+    return {
+      ...emp,
+      avatar:
+        fresh?.avatar ||
+        (typeof emp.avatar === 'string' &&
+        (emp.avatar.startsWith('data:') || emp.avatar.startsWith('/') || emp.avatar.startsWith('http'))
+          ? emp.avatar
+          : AVATAR_POOL[idx % AVATAR_POOL.length]),
+      outfitColor: fresh?.outfitColor ?? emp.outfitColor,
+      accentColor: fresh?.accentColor ?? emp.accentColor,
+      hairColor: fresh?.hairColor ?? emp.hairColor,
+      skinColor: fresh?.skinColor ?? emp.skinColor,
+      memory: Array.isArray(emp.memory) ? emp.memory : [],
+    };
+  });
+}
+
+function wmoToSafeCode(code: unknown): number {
+  const n = Number(code);
+  return Number.isFinite(n) ? n : 2;
+}
+
+const TEAM_CHECKIN_TEMPLATES: Array<{
+  from: string;
+  to: string;
+  text: (fromName: string, toName: string, openTaskTitle?: string) => string;
+  reply: (toName: string, fromName: string) => string;
+}> = [
+  {
+    from: 'javlon',
+    to: 'sardor',
+    text: (_f, t) => `${t}, backend API va server barqarorligini bir tekshirib ber.`,
+    reply: (_t, f) => `${f}, API ishlayapti, javob berish tezligi me’yorda. Autentifikatsiya qismini ham ko‘zdan kechiryapman.`,
+  },
+  {
+    from: 'javlon',
+    to: 'madina',
+    text: (_f, t, open) =>
+      `${t}, ${open ? `"${open}"` : 'bugungi hisobot'} bo‘yicha raqamlar tayyormi?`,
+    reply: (_t, f) =>
+      `${f}, tahlil deyarli tayyor. Foydalanuvchi faolligi va konversiyada ijobiy o‘sish bor.`,
+  },
+  {
+    from: 'madina',
+    to: 'aziz',
+    text: (_f, t) => `${t}, oxirgi kampaniya bo‘yicha auditoriya qiziqishi sezilarli oshgan.`,
+    reply: (_t, f) => `${f}, ajoyib yangilik! Keyingi kreativ postlarni ham shu yo‘nalishda tayyorlayman.`,
+  },
+  {
+    from: 'javlon',
+    to: 'aziz',
+    text: (_f, t) => `${t}, marketing kampaniyasi rejasini xo‘jayinga taqdim etishga tayyormi?`,
+    reply: (_t, f) => `${f}, ha, asosiy g‘oyalar va byudjet taqsimoti tayyor.`,
+  },
+];
+
+export function AgentChatView({ onNotify }: AgentChatViewProps) {
   const { agentId: routeAgentId } = useParams<{ agentId?: string }>();
   const navigate = useNavigate();
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
-  // 'hub' displays the full 3D Collaboration Universe (image_2cf73bdd);
-  // selecting any agent zooms smoothly into their workstation + Hologram Chat (image_8048f86f)
-  const [selectedAgentId, setSelectedAgentId] = useState<AgentPersonaId | null>(() =>
-    isAgentPersonaId(routeAgentId) ? routeAgentId : null
-  );
+  const [employees, setEmployees] = useState<VirtualEmployee[]>(() => hydrateEmployees());
+  const [tasks, setTasks] = useState<OfficeTask[]>(() => {
+    const saved = readJsonStorage<OfficeTask[]>(STORAGE_KEYS.tasks, INITIAL_TASKS);
+    return Array.isArray(saved) ? saved : INITIAL_TASKS;
+  });
+  const [messages, setMessages] = useState<OfficeChatMessage[]>(() => {
+    const saved = readJsonStorage<OfficeChatMessage[]>(STORAGE_KEYS.messages, []);
+    return Array.isArray(saved) ? saved : [];
+  });
+  const [colleagueLogs, setColleagueLogs] = useState<ColleagueDialogue[]>(() => {
+    const saved = readJsonStorage<ColleagueDialogue[]>(
+      STORAGE_KEYS.colleagueLogs,
+      INITIAL_COLLOQUIES
+    );
+    return Array.isArray(saved) ? saved : INITIAL_COLLOQUIES;
+  });
+  const [notifications, setNotifications] = useState<OfficeNotification[]>(() => {
+    const saved = readJsonStorage<OfficeNotification[]>(
+      STORAGE_KEYS.notifications,
+      INITIAL_NOTIFICATIONS
+    );
+    return Array.isArray(saved) ? saved : INITIAL_NOTIFICATIONS;
+  });
+  const [settings, setSettings] = useState<OfficeSettings>(() => {
+    const saved = readJsonStorage<Partial<OfficeSettings>>(STORAGE_KEYS.settings, {});
+    return { ...DEFAULT_SETTINGS, ...saved };
+  });
 
-  const [threads, setThreads] = useState<Record<AgentPersonaId, AgentChatMessage[]>>(
-    createEmptyAgentThreads
-  );
-  const [drafts, setDrafts] = useState<Record<AgentPersonaId, string>>({
-    commander: '',
-    analyst: '',
-    scout: '',
-    sentinel: '',
-  });
-  const [sendingByAgent, setSendingByAgent] = useState<Record<AgentPersonaId, boolean>>({
-    commander: false,
-    analyst: false,
-    scout: false,
-    sentinel: false,
-  });
-  const [listeningAgent, setListeningAgent] = useState<AgentPersonaId | null>(null);
-  const [ttsSnapshot, setTtsSnapshot] = useState<TtsPlayerSnapshot>(() =>
-    sharedTtsPlayer.getSnapshot()
-  );
-  const [voiceLabOpen, setVoiceLabOpen] = useState(false);
-  const [preferredVoice, setPreferredVoice] = useState<PreferredVoiceSetting>(() => {
-    try {
-      const saved = window.localStorage.getItem('agu_preferred_tts_voice');
-      if (
-        saved === 'auto' ||
-        saved === 'Charon' ||
-        saved === 'Kore' ||
-        saved === 'Puck' ||
-        saved === 'Zephyr' ||
-        saved === 'Fenrir'
-      ) {
-        return saved;
-      }
-    } catch {
-      // ignore storage errors
+  // Initial state matches the reference screenshot 1:1 (Javlon facing boss with glowing popup)
+  const [activeEmployeeId, setActiveEmployeeId] = useState<string | null>(() => {
+    if (routeAgentId && INITIAL_EMPLOYEES.some((e) => e.id === routeAgentId || e.personaId === routeAgentId)) {
+      const hit = INITIAL_EMPLOYEES.find((e) => e.id === routeAgentId || e.personaId === routeAgentId);
+      return hit?.id ?? 'javlon';
     }
-    return 'auto';
+    return 'javlon';
   });
-  const [collaborators, setCollaborators] = useState<AgentPersonaId[]>([]);
-  const [localAttachments, setLocalAttachments] = useState<
-    Record<string, ComposerAttachment[]>
-  >({});
+  const [focusedView, setFocusedView] = useState(false);
+  const [voicePopupOpen, setVoicePopupOpen] = useState(true);
+  const [voiceHeadline, setVoiceHeadline] = useState(GREETING_BY_LANG.uz.title);
+  const [voiceSubtitle, setVoiceSubtitle] = useState(GREETING_BY_LANG.uz.subtitle);
+  const [quickDraft, setQuickDraft] = useState('');
+  const [sendingAi, setSendingAi] = useState(false);
 
-  // Smooth typewriter streaming reveal for freshly arrived real API replies
-  const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
-  const [streamingText, setStreamingText] = useState('');
-  const streamTimerRef = useRef<number | null>(null);
+  const [isListening, setIsListening] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [speakingLevel, setSpeakingLevel] = useState(0);
 
-  // Hologram panel layout controls
-  const [panelSize, setPanelSize] = useState<'normal' | 'wide'>('normal');
-  const [panelHidden, setPanelHidden] = useState(false);
-  const [fullScreen, setFullScreen] = useState(false);
+  const [employeeActivities, setEmployeeActivities] = useState<Record<string, EmployeeActivity>>({});
+  const [employeePostures, setEmployeePostures] = useState<Record<string, EmployeePosture>>({});
+  const [colleaguePair, setColleaguePair] = useState<{ fromId: string; toId: string; at: number } | null>(null);
+  const [resetCameraSignal, setResetCameraSignal] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
-  // Real backend telemetry & key state
-  const [loadingMessages, setLoadingMessages] = useState(true);
-  const [loadingContext, setLoadingContext] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [keys, setKeys] = useState<GeminiKeyItem[]>([]);
+  // Modals / Popovers
+  const [activeDock, setActiveDock] = useState<DockSection>('mic');
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const [agentsAdminOpen, setAgentsAdminOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [analyticsOpen, setAnalyticsOpen] = useState(false);
+
+  // Live Clock & Weather & Backend Snapshot
+  const [now, setNow] = useState(() => new Date());
+  const [weather, setWeather] = useState<WeatherInfo>({
+    tempC: 8,
+    code: 2,
+    city: settings.city || 'Toshkent',
+  });
   const [snapshot, setSnapshot] = useState<AgentChatSnapshot | null>(null);
 
-  // Gentle cursor parallax on the agent portrait stage
-  const [parallax, setParallax] = useState({ x: 0, y: 0 });
-  const stageRef = useRef<HTMLDivElement | null>(null);
+  // Imperative refs for audio/speech cleanup
+  const speechRecRef = useRef<SpeechRecHandle | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const meterRafRef = useRef<number | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const ttsStopRef = useRef<(() => void) | null>(null);
+  const isListeningRef = useRef(false);
+  const activeEmployeeIdRef = useRef<string | null>(activeEmployeeId);
+  const employeesRef = useRef(employees);
+  const settingsRef = useRef(settings);
 
+  isListeningRef.current = isListening;
+  activeEmployeeIdRef.current = activeEmployeeId;
+  employeesRef.current = employees;
+  settingsRef.current = settings;
+
+  // Persist changes to localStorage
   useEffect(() => {
-    if (isAgentPersonaId(routeAgentId)) {
-      setSelectedAgentId(routeAgentId);
-      setPanelHidden(false);
-    } else if (!routeAgentId) {
-      setSelectedAgentId(null);
-      setFullScreen(false);
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.employees, JSON.stringify(employees));
+    } catch {
+      // ignore quota errors
     }
-  }, [routeAgentId]);
+  }, [employees]);
 
   useEffect(() => {
-    let alive = true;
-    setLoadingMessages(true);
-    void fetchAgentChatMessages()
-      .then((res) => {
-        if (!alive) return;
-        if (res.ok) {
-          setThreads(groupMessagesByAgent(res.messages));
-        }
-      })
-      .finally(() => {
-        if (alive) setLoadingMessages(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [user?.id]);
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.tasks, JSON.stringify(tasks));
+    } catch {
+      // ignore quota errors
+    }
+  }, [tasks]);
 
-  const loadContext = useCallback(
-    async (manual = false) => {
-      if (manual) setRefreshing(true);
-      else setLoadingContext(true);
-      try {
-        const res = await fetchAgentChatContext();
-        if (res.ok && res.data) {
-          setKeys(res.data.keys);
-          setSnapshot(res.data.snapshot);
-          if (manual) {
-            onNotify('success', 'Jonli tizim holati yangilandi.');
-          }
-        } else if (manual) {
-          onNotify('error', res.message || 'Ma’lumotlarni yangilab bo‘lmadi.');
-        }
-      } finally {
-        setLoadingContext(false);
-        setRefreshing(false);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.messages, JSON.stringify(messages.slice(-200)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [messages]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.colleagueLogs, JSON.stringify(colleagueLogs.slice(-80)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [colleagueLogs]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.notifications, JSON.stringify(notifications.slice(-40)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [notifications]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings));
+    } catch {
+      // ignore quota errors
+    }
+  }, [settings]);
+
+  // Sync route param -> selected employee
+  useEffect(() => {
+    if (!routeAgentId) return;
+    const hit = employees.find((e) => e.id === routeAgentId || e.personaId === routeAgentId);
+    if (hit && hit.id !== activeEmployeeId) {
+      setActiveEmployeeId(hit.id);
+      setVoicePopupOpen(true);
+    }
+  }, [routeAgentId, employees, activeEmployeeId]);
+
+  // Live clock
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(new Date()), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+
+  // Silent backend snapshot for AnalyticsModal
+  useEffect(() => {
+    let active = true;
+    void fetchAgentChatContext().then((res) => {
+      if (active && res.ok && res.data?.snapshot) {
+        setSnapshot(res.data.snapshot);
       }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Live weather from Open-Meteo (free, no API key)
+  useEffect(() => {
+    const city = (settings.city || 'Toshkent').trim();
+    if (!city) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const geoRes = await fetch(
+          `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en`,
+          { signal: controller.signal }
+        );
+        if (!geoRes.ok) return;
+        const geoJson = (await geoRes.json()) as {
+          results?: Array<{ latitude: number; longitude: number; name: string }>;
+        };
+        const hit = geoJson.results?.[0];
+        if (!hit) return;
+
+        const wxRes = await fetch(
+          `https://api.open-meteo.com/v1/forecast?latitude=${hit.latitude}&longitude=${hit.longitude}&current=temperature_2m,weather_code`,
+          { signal: controller.signal }
+        );
+        if (!wxRes.ok) return;
+        const wxJson = (await wxRes.json()) as {
+          current?: { temperature_2m?: number; weather_code?: number };
+        };
+        if (typeof wxJson.current?.temperature_2m === 'number') {
+          setWeather({
+            tempC: wxJson.current.temperature_2m,
+            code: wmoToSafeCode(wxJson.current.weather_code),
+            city: hit.name || city,
+          });
+        }
+      } catch {
+        // Keep last valid weather quietly
+      }
+    }, 350);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [settings.city]);
+
+  // Fullscreen state tracking
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const pushNotification = useCallback(
+    (title: string, detail: string, tone: OfficeNotification['tone'] = 'info') => {
+      const item: OfficeNotification = {
+        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title,
+        detail,
+        timestamp: formatOfficeTime(new Date()),
+        read: false,
+        tone,
+      };
+      setNotifications((prev) => [item, ...prev.slice(0, 39)]);
     },
-    [onNotify]
+    []
   );
 
-  useEffect(() => {
-    void loadContext(false);
-  }, [loadContext]);
+  const stopSpeaking = useCallback(() => {
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    ttsStopRef.current?.();
+    ttsStopRef.current = null;
+    setIsSpeaking(false);
+    setSpeakingLevel(0);
+    setAudioLevel(0);
+  }, []);
 
-  useEffect(() => {
-    sharedTtsPlayer.setUserScope(user?.id);
-  }, [user?.id]);
+  const speakForEmployee = useCallback(
+    async (employee: VirtualEmployee, text: string) => {
+      stopSpeaking();
+      const ctrl = new AbortController();
+      ttsAbortRef.current = ctrl;
+      setIsSpeaking(true);
 
+      const handle = await speakEmployeeText({
+        text,
+        employee,
+        lang: settingsRef.current.language,
+        engine: settingsRef.current.ttsEngine,
+        signal: ctrl.signal,
+        onStart: () => {
+          setIsSpeaking(true);
+        },
+        onAudioLevel: (lvl) => {
+          setSpeakingLevel(lvl);
+          if (!isListeningRef.current) setAudioLevel(lvl);
+        },
+        onUnavailable: (reason) => {
+          onNotify?.('info', reason);
+        },
+        onEnd: () => {
+          if (ttsAbortRef.current === ctrl) {
+            setIsSpeaking(false);
+            setSpeakingLevel(0);
+            if (!isListeningRef.current) setAudioLevel(0);
+          }
+        },
+      });
+      ttsStopRef.current = handle.stop;
+    },
+    [onNotify, stopSpeaking]
+  );
+
+  const stopListening = useCallback(() => {
+    if (meterRafRef.current) {
+      window.cancelAnimationFrame(meterRafRef.current);
+      meterRafRef.current = null;
+    }
+    speechRecRef.current?.stop();
+    speechRecRef.current = null;
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setIsListening(false);
+    setAudioLevel(0);
+  }, []);
+
+  // Cleanup all audio/mic streams on unmount
   useEffect(() => {
-    const unsubscribe = sharedTtsPlayer.subscribe(setTtsSnapshot);
     return () => {
-      unsubscribe();
-      sharedTtsPlayer.stop();
-      if (streamTimerRef.current) {
-        window.clearInterval(streamTimerRef.current);
-      }
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      stopListening();
+      stopSpeaking();
     };
+  }, [stopListening, stopSpeaking]);
+
+  const callEmployee = useCallback(
+    (empId: string, speakGreeting = true, zoomFocus = true) => {
+      const emp = employeesRef.current.find((e) => e.id === empId);
+      if (!emp) return;
+      const greet = GREETING_BY_LANG[settingsRef.current.language] ?? GREETING_BY_LANG.uz;
+      setActiveEmployeeId(emp.id);
+      setVoicePopupOpen(true);
+      if (zoomFocus) setFocusedView(true);
+      setVoiceHeadline(greet.title);
+      setVoiceSubtitle(greet.subtitle);
+      setActiveDock('mic');
+
+      if (routeAgentId && routeAgentId !== emp.id) {
+        navigate(`/agent-chat/${emp.id}`, { replace: true });
+      }
+
+      if (speakGreeting && settingsRef.current.autoSpeakReply) {
+        void speakForEmployee(emp, greet.spoken);
+      }
+    },
+    [navigate, routeAgentId, speakForEmployee]
+  );
+
+  const handlePostureChange = useCallback((empId: string, posture: EmployeePosture) => {
+    setEmployeePostures((prev) => (prev[empId] === posture ? prev : { ...prev, [empId]: posture }));
   }, []);
 
-  const startReveal = useCallback((msgId: string, fullText: string) => {
-    if (streamTimerRef.current) {
-      window.clearInterval(streamTimerRef.current);
-      streamTimerRef.current = null;
-    }
-    if (!fullText || fullText.length > 2600) {
-      setStreamingMsgId(null);
-      setStreamingText('');
-      return;
-    }
-    setStreamingMsgId(msgId);
-    setStreamingText('');
-    let cursor = 0;
-    const step = Math.max(4, Math.ceil(fullText.length / 75));
-    streamTimerRef.current = window.setInterval(() => {
-      cursor = Math.min(fullText.length, cursor + step);
-      setStreamingText(fullText.slice(0, cursor));
-      if (cursor >= fullText.length && streamTimerRef.current) {
-        window.clearInterval(streamTimerRef.current);
-        streamTimerRef.current = null;
-        setStreamingMsgId(null);
-        setStreamingText('');
+  const executePhysicalCommand = useCallback(
+    (emp: VirtualEmployee, cmd: EmployeePhysicalCommand, rawText: string, source: 'voice' | 'text') => {
+      const nextPosture: EmployeePosture =
+        cmd === 'stand' ? 'standing' : cmd === 'walk' ? 'walking_to_boss' : 'returning';
+      handlePostureChange(emp.id, nextPosture);
+
+      const ack = getCommandAckReply(emp, cmd);
+      const ts = formatOfficeTime(new Date());
+      setActiveEmployeeId(emp.id);
+      setVoicePopupOpen(true);
+      setVoiceHeadline(`${emp.name}:`);
+      setVoiceSubtitle(ack);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `m-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          employeeId: emp.id,
+          role: 'user',
+          text: rawText,
+          timestamp: ts,
+          source,
+        },
+        {
+          id: `m-a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          employeeId: emp.id,
+          role: 'assistant',
+          text: ack,
+          timestamp: ts,
+          source,
+        },
+      ]);
+
+      if (settingsRef.current.autoSpeakReply) {
+        void speakForEmployee(emp, ack);
       }
-    }, 18);
-  }, []);
+    },
+    [handlePostureChange, speakForEmployee]
+  );
 
-  const handleSelectAgent = (id: AgentPersonaId) => {
-    setSelectedAgentId(id);
-    setPanelHidden(false);
-    setFullScreen(false);
-    navigate(`/agent-chat/${id}`, { replace: true });
-  };
+  const handleSendToEmployee = useCallback(
+    async (empId: string, rawText: string, source: 'voice' | 'text' = 'text') => {
+      const text = rawText.trim();
+      if (!text) return;
+      const emp = employeesRef.current.find((e) => e.id === empId);
+      if (!emp) return;
 
-  const handleReturnHub = () => {
-    setSelectedAgentId(null);
-    setFullScreen(false);
-    setPanelHidden(false);
-    navigate('/agent-chat', { replace: true });
-  };
-
-  const sendToAgent = useCallback(
-    async (
-      agentId: AgentPersonaId,
-      rawText: string,
-      attachments: ComposerAttachment[] = [],
-      fromCollab = false
-    ) => {
-      if ((!rawText && attachments.length === 0) || sendingByAgent[agentId]) return;
-
-      // Build real backend prompt including attached file text honestly
-      const sections: string[] = [];
-      if (rawText) sections.push(rawText);
-      for (const att of attachments) {
-        if (att.kind === 'file' && att.textContent) {
-          sections.push(
-            `\n[Biriktirilgan fayl: ${att.name}]\n\`\`\`\n${att.textContent.slice(0, 4000)}\n\`\`\``
-          );
-        } else if (att.kind === 'image') {
-          sections.push(`\n[Biriktirilgan rasm nomi: ${att.name}]`);
-        }
+      // 1) Execute physical commands (stand / walk / return) immediately at 0ms synced with voice!
+      const cmd = parseEmployeeCommand(text);
+      if (cmd) {
+        executePhysicalCommand(emp, cmd, text, source);
+        return;
       }
-      const promptPayload = sections.join('\n').trim().slice(0, 1500);
-      const displayLabel =
-        rawText ||
-        attachments
-          .map((a) => (a.kind === 'image' ? `Rasm: ${a.name}` : `Fayl: ${a.name}`))
-          .join(', ');
 
-      const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const userMsg: AgentChatMessage = {
-        id: userMsgId,
+      const ts = formatOfficeTime(new Date());
+      const userMsg: OfficeChatMessage = {
+        id: `m-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        employeeId: emp.id,
         role: 'user',
-        text: displayLabel,
-        timestamp: nowTimeString(),
-        agentId,
+        text,
+        timestamp: ts,
+        source,
       };
+      const aiMsgId = `m-a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
 
-      if (attachments.length > 0) {
-        setLocalAttachments((prev) => ({
-          ...prev,
-          [userMsgId]: attachments,
-        }));
-      }
+      setActiveEmployeeId(emp.id);
+      setVoicePopupOpen(true);
+      setVoiceHeadline(`${emp.name}:`);
+      setVoiceSubtitle('');
+      setMessages((prev) => [
+        ...prev,
+        userMsg,
+        {
+          id: aiMsgId,
+          employeeId: emp.id,
+          role: 'assistant',
+          text: '',
+          timestamp: ts,
+          source,
+        },
+      ]);
+      setSendingAi(true);
 
-      const historyPayload = threads[agentId]
-        .filter((m) => !m.isError)
-        .slice(-14)
+      const empHistory = messages
+        .filter((m) => m.employeeId === emp.id && !m.isError && m.text.trim())
+        .slice(-10)
         .map((m) => ({ role: m.role, text: m.text, time: m.timestamp }));
 
-      setThreads((prev) => ({
-        ...prev,
-        [agentId]: [...prev[agentId], userMsg],
-      }));
-      if (!fromCollab) {
-        setDrafts((prev) => ({ ...prev, [agentId]: '' }));
-      }
-      setSendingByAgent((prev) => ({ ...prev, [agentId]: true }));
+      const tasksSummary = tasks
+        .filter((t) => emp.telegramActive || t.assigneeId === emp.id)
+        .map((t) => `- ${t.title} [${t.completed ? 'bajarilgan' : 'faol'}]`)
+        .join('\n');
 
       try {
-        const res = await sendAgentChatMessage({
-          message: promptPayload,
-          agentMode: agentId,
-          history: historyPayload,
-        });
-
-        if (res.ok && res.data) {
-          const data = res.data;
-          setKeys(data.keys);
-          setSnapshot(data.snapshot);
-
-          const replyId = `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          const replyMsg: AgentChatMessage = {
-            id: replyId,
-            role: 'assistant',
-            text: data.reply,
-            timestamp: nowTimeString(),
-            agentId,
-            provider: data.provider,
-            model: data.model,
-            keyLabel: data.keyLabel,
-            latencyMs: data.latencyMs,
-            skippedAttempts: data.skippedAttempts,
-          };
-
-          setThreads((prev) => ({
-            ...prev,
-            [agentId]: [...prev[agentId], replyMsg],
-          }));
-          startReveal(replyId, data.reply);
-
-          const mentioned = detectMentionedAgents(data.reply, agentId);
-          if (mentioned.length > 0) {
-            setCollaborators((prev) => Array.from(new Set([...prev, ...mentioned])));
+        const res = await streamAgentChatMessage(
+          {
+            message: text,
+            agentMode: emp.personaId,
+            history: empHistory,
+            customEmployee: {
+              name: emp.name,
+              role: emp.role,
+              systemPrompt: emp.systemPrompt,
+              tasksSummary,
+              language: settingsRef.current.language,
+            },
+          },
+          {
+            onDelta: (_chunk, accumulated) => {
+              setVoiceSubtitle(accumulated);
+              setMessages((prev) =>
+                prev.map((m) => (m.id === aiMsgId ? { ...m, text: accumulated } : m))
+              );
+            },
           }
+        );
 
-          if (data.skippedAttempts && data.skippedAttempts.length > 0) {
-            onNotify(
-              'info',
-              `Limit sababli ${data.skippedAttempts.length} ta Gemini kalitdan keyingi kalitga o‘tildi.`
+        let finalReply = res.reply.trim();
+        let usedFallback = false;
+
+        if (!finalReply) {
+          usedFallback = true;
+          finalReply = buildLocalGreetingReply(
+            emp,
+            tasks,
+            employeesRef.current,
+            settingsRef.current.language
+          );
+          if (res.message) {
+            pushNotification(
+              `${emp.name} — ofis javobi`,
+              `AI server band bo‘lgani uchun qisqa ofis holati berildi.`,
+              'warning'
             );
           }
-        } else {
-          if (res.keys) setKeys(res.keys);
-          if (res.snapshot) setSnapshot(res.snapshot);
-          const errMsg: AgentChatMessage = {
-            id: `e-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            role: 'assistant',
-            text: res.message || 'Agent javob bera olmadi. Gemini kalitlarni tekshiring.',
-            timestamp: nowTimeString(),
-            agentId,
-            skippedAttempts: res.skippedAttempts,
-            isError: true,
-          };
-          setThreads((prev) => ({
-            ...prev,
-            [agentId]: [...prev[agentId], errMsg],
-          }));
-          onNotify('error', res.message || 'Javob olib bo‘lmadi.');
+        }
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === aiMsgId
+              ? { ...m, text: finalReply, timestamp: formatOfficeTime(new Date()) }
+              : m
+          )
+        );
+        setVoiceHeadline(`${emp.name}:`);
+        setVoiceSubtitle(finalReply);
+
+        setEmployees((prev) =>
+          prev.map((item) =>
+            item.id === emp.id
+              ? {
+                  ...item,
+                  memory: [...item.memory.slice(-6), `${ts}: ${text.slice(0, 72)}`],
+                }
+              : item
+          )
+        );
+
+        if (usedFallback) {
+          onNotify?.('info', `${emp.name} lokal ofis ma’lumotlari asosida javob berdi.`);
+        }
+
+        if (settingsRef.current.autoSpeakReply) {
+          void speakForEmployee(emp, finalReply);
+        }
+      } catch {
+        const fallback = buildLocalGreetingReply(
+          emp,
+          tasks,
+          employeesRef.current,
+          settingsRef.current.language
+        );
+        setMessages((prev) =>
+          prev.map((m) => (m.id === aiMsgId ? { ...m, text: fallback } : m))
+        );
+        setVoiceHeadline(`${emp.name}:`);
+        setVoiceSubtitle(fallback);
+        if (settingsRef.current.autoSpeakReply) {
+          void speakForEmployee(emp, fallback);
         }
       } finally {
-        setSendingByAgent((prev) => ({ ...prev, [agentId]: false }));
+        setSendingAi(false);
       }
     },
-    [onNotify, sendingByAgent, startReveal, threads]
+    [executePhysicalCommand, messages, onNotify, pushNotification, speakForEmployee, tasks]
   );
 
-  const handleInviteCollaborator = (
-    targetId: AgentPersonaId,
-    contextPrompt?: string
-  ) => {
-    setCollaborators((prev) =>
-      prev.includes(targetId) ? prev : [...prev, targetId]
-    );
-    const mate = UNIVERSE_AGENT_MAP[targetId];
-    setSelectedAgentId(targetId);
-    setPanelHidden(false);
-    navigate(`/agent-chat/${targetId}`, { replace: true });
+  const startListening = useCallback(async () => {
+    stopSpeaking();
+    setVoicePopupOpen(true);
+    setActiveDock('mic');
 
-    if (contextPrompt) {
-      const originName = selectedAgentId
-        ? UNIVERSE_AGENT_MAP[selectedAgentId].codeName
-        : 'Commander';
-      onNotify('info', `${mate.codeName} hamkorlikka chaqirildi!`);
-      void sendToAgent(
-        targetId,
-        `${originName} sizni hamkorlikka chaqirdi. Foydalanuvchi savoli: "${contextPrompt}". O‘z yo‘nalishingiz bo‘yicha qisqa va aniq javob bering.`,
-        [],
-        true
-      );
-    } else {
-      onNotify('info', `${mate.codeName} ish muhitiga o‘tildi.`);
-    }
-  };
-
-  const handleClearActiveThread = async () => {
-    if (!selectedAgentId) return;
-    const ok = await clearAgentChatMessages(selectedAgentId);
-    if (!ok) {
-      onNotify('error', 'Suhbat tarixini tozalab bo‘lmadi.');
+    // Start Web Audio level meter if browser permits microphone
+    try {
+      if (navigator.mediaDevices?.getUserMedia) {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        micStreamRef.current = stream;
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          audioCtxRef.current = ctx;
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 128;
+          src.connect(analyser);
+          const data = new Uint8Array(analyser.frequencyBinCount);
+          const tick = () => {
+            if (!isListeningRef.current) return;
+            analyser.getByteFrequencyData(data);
+            let sum = 0;
+            for (let i = 0; i < data.length; i++) sum += data[i];
+            const avg = sum / Math.max(1, data.length) / 140;
+            setAudioLevel(Math.min(1, avg));
+            meterRafRef.current = window.requestAnimationFrame(tick);
+          };
+          meterRafRef.current = window.requestAnimationFrame(tick);
+        }
+      }
+    } catch {
+      onNotify?.('error', 'Mikrofonga ruxsat berilmadi. Matn orqali buyruq yozishingiz mumkin.');
+      pushNotification('Mikrofon rad etildi', 'Brauzer sozlamalaridan mikrofon ruxsatini yoqing.', 'warning');
       return;
     }
-    setThreads((prev) => ({
-      ...prev,
-      [selectedAgentId]: [],
-    }));
-    setCollaborators((prev) => prev.filter((c) => c !== selectedAgentId));
-    onNotify(
-      'info',
-      `${UNIVERSE_AGENT_MAP[selectedAgentId].codeName} bilan suhbat tozalandi.`
-    );
-  };
 
-  const speakingId =
-    ttsSnapshot.stage === 'playing' || ttsSnapshot.stage === 'paused' || ttsSnapshot.stage === 'buffering'
-      ? ttsSnapshot.sessionId
-      : null;
-  const speakingLoadingId =
-    ttsSnapshot.stage === 'analyzing' ||
-    ttsSnapshot.stage === 'chunking' ||
-    ttsSnapshot.stage === 'generating'
-      ? ttsSnapshot.sessionId
-      : null;
-  const speakingAgent =
-    ttsSnapshot.stage === 'playing' || ttsSnapshot.stage === 'buffering'
-      ? ttsSnapshot.agentId
-      : null;
+    setIsListening(true);
+    isListeningRef.current = true;
+    const greet = GREETING_BY_LANG[settingsRef.current.language] ?? GREETING_BY_LANG.uz;
+    setVoiceHeadline(greet.title);
+    setVoiceSubtitle('Xodim ismini ayting (masalan: "Javlon!", "Sardor!")...');
 
-  const handleToggleSpeech = (msg: AgentChatMessage) => {
-    if (ttsSnapshot.sessionId === msg.id) {
-      if (ttsSnapshot.stage === 'playing') {
-        sharedTtsPlayer.pause();
-        return;
-      }
-      if (ttsSnapshot.stage === 'paused') {
-        sharedTtsPlayer.resume();
-        return;
-      }
-      if (
-        ttsSnapshot.stage === 'analyzing' ||
-        ttsSnapshot.stage === 'chunking' ||
-        ttsSnapshot.stage === 'generating' ||
-        ttsSnapshot.stage === 'buffering'
-      ) {
-        sharedTtsPlayer.stop();
-        return;
-      }
+    const rec = startSpeechListener({
+        lang: settingsRef.current.language,
+        continuous: true,
+        onInterim: (interim) => {
+          setVoiceSubtitle(`"${interim}"`);
+        },
+        onFinal: (finalText) => {
+          const matched = matchCalledEmployee(finalText, employeesRef.current);
+          const cleaned = finalText.trim();
+          if (matched) {
+            // Check if user only called the name or also gave a command
+            const stripped = cleaned
+              .toLowerCase()
+              .replace(matched.name.toLowerCase(), '')
+              .replace(/[!,.\s]+/g, ' ')
+              .trim();
+            if (stripped.length < 4) {
+              callEmployee(matched.id, true);
+              return;
+            }
+            setActiveEmployeeId(matched.id);
+            void handleSendToEmployee(matched.id, cleaned, 'voice');
+            return;
+          }
+          const targetId = activeEmployeeIdRef.current ?? employeesRef.current[0]?.id;
+          if (targetId && cleaned.length >= 3) {
+            void handleSendToEmployee(targetId, cleaned, 'voice');
+          }
+        },
+        onError: (msg) => {
+          onNotify?.('error', msg);
+          stopListening();
+        },
+        onEnd: () => {
+          if (isListeningRef.current) {
+            // Speech recognition stopped automatically — reflect cleanly
+            stopListening();
+          }
+        },
+      });
+
+    speechRecRef.current = rec;
+    if (!rec.supported) {
+      setVoiceSubtitle('Ovoz aniqlash bu brauzerda cheklangan — quyidagi satrga buyruq yozing.');
     }
+  }, [callEmployee, handleSendToEmployee, onNotify, pushNotification, stopListening, stopSpeaking]);
 
-    const targetAgent: AgentPersonaId =
-      msg.agentId && isAgentPersonaId(msg.agentId)
-        ? msg.agentId
-        : selectedAgentId || 'commander';
-    const voiceOverride = preferredVoice === 'auto' ? undefined : preferredVoice;
-
-    void sharedTtsPlayer.playText({
-      sessionId: msg.id,
-      text: msg.text,
-      agentId: targetAgent,
-      voice: voiceOverride,
-    });
-  };
-
-  const activeKeysCount = keys.filter((k) => k.enabled && k.status === 'active').length;
-  const cooldownKeysCount = keys.filter(
-    (k) => k.enabled && k.status === 'cooldown'
-  ).length;
-  const totalEnabledKeys = Math.max(keys.filter((k) => k.enabled).length, 0);
-  const keyHealthPct =
-    totalEnabledKeys > 0 ? Math.round((activeKeysCount / totalEnabledKeys) * 100) : 0;
-
-  const agentStates = useMemo<Record<AgentPersonaId, AgentActivityState>>(() => {
-    const base: Record<AgentPersonaId, AgentActivityState> = {
-      commander: 'online',
-      analyst: 'online',
-      scout: 'online',
-      sentinel: 'online',
-    };
-    for (const ag of UNIVERSE_AGENTS) {
-      if (!loadingContext && activeKeysCount === 0) {
-        base[ag.id] = 'offline';
-      } else if (sendingByAgent[ag.id]) {
-        base[ag.id] = 'thinking';
-      } else if (listeningAgent === ag.id) {
-        base[ag.id] = 'listening';
-      } else if (speakingAgent === ag.id || (streamingMsgId && selectedAgentId === ag.id)) {
-        base[ag.id] = 'speaking';
-      } else if (collaborators.includes(ag.id) && ag.id !== selectedAgentId) {
-        base[ag.id] = 'working';
-      } else {
-        base[ag.id] = 'online';
-      }
+  const handleToggleMic = useCallback(() => {
+    if (isListening) {
+      stopListening();
+    } else {
+      void startListening();
     }
-    return base;
-  }, [
-    activeKeysCount,
-    collaborators,
-    listeningAgent,
-    loadingContext,
-    selectedAgentId,
-    sendingByAgent,
-    speakingAgent,
-    streamingMsgId,
-  ]);
+  }, [isListening, startListening, stopListening]);
 
-  const messageCounts = useMemo<Record<AgentPersonaId, number>>(
-    () => ({
-      commander: threads.commander.length,
-      analyst: threads.analyst.length,
-      scout: threads.scout.length,
-      sentinel: threads.sentinel.length,
-    }),
-    [threads]
+  const handleQuickSend = useCallback(() => {
+    const text = quickDraft.trim();
+    if (!text || sendingAi) return;
+    setQuickDraft('');
+    const targetId = activeEmployeeId ?? employees[0]?.id;
+    if (!targetId) return;
+    void handleSendToEmployee(targetId, text, 'text');
+  }, [activeEmployeeId, employees, handleSendToEmployee, quickDraft, sendingAi]);
+
+  const handleToggleTask = useCallback(
+    (taskId: string) => {
+      setTasks((prev) =>
+        prev.map((t) => {
+          if (t.id !== taskId) return t;
+          const nextDone = !t.completed;
+          if (nextDone) {
+            pushNotification('Vazifa bajarildi', `"${t.title}" yakunlandi.`, 'success');
+          }
+          return { ...t, completed: nextDone };
+        })
+      );
+    },
+    [pushNotification]
   );
 
-  const activeAgent = selectedAgentId ? UNIVERSE_AGENT_MAP[selectedAgentId] : null;
-  const activeStageState: AgentActivityState = selectedAgentId
-    ? agentStates[selectedAgentId]
-    : Object.values(sendingByAgent).some(Boolean)
-      ? 'thinking'
-      : 'online';
+  const handleAddTask = useCallback(
+    (title: string, assigneeId: string, priority: OfficeTask['priority']) => {
+      const next: OfficeTask = {
+        id: `task-${Date.now()}`,
+        title,
+        completed: false,
+        assigneeId,
+        priority,
+        dueLabel: 'Bugun',
+        createdAt: formatOfficeTime(new Date()),
+      };
+      setTasks((prev) => [next, ...prev]);
+      const owner = employees.find((e) => e.id === assigneeId)?.name ?? 'Jamoa';
+      pushNotification('Yangi vazifa qo‘shildi', `${title} → ${owner}`, 'info');
+      onNotify?.('success', `Vazifa ${owner}ga biriktirildi.`);
+    },
+    [employees, onNotify, pushNotification]
+  );
 
-  const onlineCount = Object.values(agentStates).filter((s) => s === 'online').length;
-  const busyCount = Object.values(agentStates).filter(
-    (s) => s === 'thinking' || s === 'working' || s === 'listening' || s === 'speaking'
-  ).length;
-  const offlineCount = Object.values(agentStates).filter((s) => s === 'offline').length;
+  const handleDeleteTask = useCallback((taskId: string) => {
+    setTasks((prev) => prev.filter((t) => t.id !== taskId));
+  }, []);
 
-  const handleStagePointer = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = stageRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return;
-    const x = ((e.clientX - rect.left) / rect.width - 0.5) * 10;
-    const y = ((e.clientY - rect.top) / rect.height - 0.5) * 6;
-    setParallax({ x, y });
-  };
+  const handleTriggerTeamChat = useCallback(() => {
+    const openTask = tasks.find((t) => !t.completed)?.title;
+    const tpl = TEAM_CHECKIN_TEMPLATES[colleagueLogs.length % TEAM_CHECKIN_TEMPLATES.length];
+    const fromEmp = employees.find((e) => e.id === tpl.from) ?? employees[0];
+    const toEmp = employees.find((e) => e.id === tpl.to) ?? employees[1] ?? employees[0];
+    if (!fromEmp || !toEmp || fromEmp.id === toEmp.id) return;
+
+    const ts = formatOfficeTime(new Date());
+    setColleaguePair({ fromId: fromEmp.id, toId: toEmp.id, at: Date.now() });
+    setColleagueLogs((prev) => [
+      {
+        id: `col-${Date.now()}-1`,
+        fromId: fromEmp.id,
+        toId: toEmp.id,
+        text: tpl.text(fromEmp.name, toEmp.name, openTask),
+        timestamp: ts,
+      },
+      ...prev.slice(0, 78),
+    ]);
+    pushNotification(
+      'Jamoa muloqoti',
+      `${fromEmp.name} ${toEmp.name}dan vazifa holatini so‘radi.`,
+      'info'
+    );
+
+    window.setTimeout(() => {
+      setColleagueLogs((prev) => [
+        {
+          id: `col-${Date.now()}-2`,
+          fromId: toEmp.id,
+          toId: fromEmp.id,
+          text: tpl.reply(toEmp.name, fromEmp.name),
+          timestamp: formatOfficeTime(new Date()),
+        },
+        ...prev.slice(0, 78),
+      ]);
+    }, 1800);
+  }, [colleagueLogs.length, employees, pushNotification, tasks]);
+
+  // Occasional subtle autonomous colleague pulse when office is active
+  useEffect(() => {
+    if (!settings.officeActive || employees.length < 2) return;
+    const timer = window.setInterval(() => {
+      if (isListeningRef.current) return;
+      const a = employees[Math.floor(Math.random() * employees.length)];
+      const others = employees.filter((e) => e.id !== a.id);
+      const b = others[Math.floor(Math.random() * others.length)];
+      if (a && b) {
+        setColleaguePair({ fromId: a.id, toId: b.id, at: Date.now() });
+      }
+    }, 28000);
+    return () => window.clearInterval(timer);
+  }, [employees, settings.officeActive]);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (rootRef.current?.requestFullscreen) {
+        await rootRef.current.requestFullscreen();
+      }
+    } catch {
+      onNotify?.('info', 'To‘liq ekran rejimini brauzer ruxsat bermadi.');
+    }
+  }, [onNotify]);
+
+  const handleSelectDock = useCallback(
+    (dock: DockSection) => {
+      setActiveDock(dock);
+      setNotificationsOpen(false);
+      if (dock === 'mic') {
+        if (!voicePopupOpen) {
+          setVoicePopupOpen(true);
+          if (!activeEmployeeId && employees[0]) setActiveEmployeeId(employees[0].id);
+        } else {
+          handleToggleMic();
+        }
+      } else if (dock === 'history') {
+        setHistoryOpen(true);
+      } else if (dock === 'tasks') {
+        setTasksOpen(true);
+      } else if (dock === 'agents') {
+        setAgentsAdminOpen(true);
+      } else if (dock === 'settings') {
+        setSettingsOpen(true);
+      }
+    },
+    [activeEmployeeId, employees, handleToggleMic, voicePopupOpen]
+  );
+
+  const handleActivityChange = useCallback((empId: string, activity: EmployeeActivity) => {
+    setEmployeeActivities((prev) => (prev[empId] === activity ? prev : { ...prev, [empId]: activity }));
+  }, []);
+
+  const unreadNotifications = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
 
   return (
     <div
-      ref={stageRef}
-      onMouseMove={handleStagePointer}
-      className="agu-shell relative flex min-h-[calc(100vh-8.2rem)] flex-col justify-between lg:h-[calc(100vh-8.2rem)]"
+      ref={rootRef}
+      className="relative h-full min-h-[600px] w-full overflow-hidden bg-[#060b18]"
     >
-      {/* Photorealistic 16:9 UE5 Virtual Office Backdrop (1:1 Reference Match) */}
-      <div
-        className="pointer-events-none absolute inset-0 z-0 overflow-hidden bg-[#040713]"
-        aria-hidden="true"
-      >
-        <div
-          className="agu-room-breath absolute inset-0 transition-transform duration-500 ease-out"
-          style={{
-            transform: `translate3d(${(-parallax.x).toFixed(1)}px, ${(-parallax.y).toFixed(1)}px, 0) scale(1.03)`,
-          }}
-        >
-          <img
-            key={activeAgent ? activeAgent.id : 'hub'}
-            src={activeAgent ? activeAgent.roomBackdrop : HUB_UNIVERSE_BACKDROP}
-            alt=""
-            className="h-full w-full object-cover transition-opacity duration-500"
-            style={{
-              objectPosition: activeAgent
-                ? activeAgent.subjectSide === 'left'
-                  ? '30% 42%'
-                  : '70% 42%'
-                : '50% 46%',
-            }}
-          />
-        </div>
-
-        {/* Light cinematic edge vignette keeping the UE5 scene vivid and razor sharp */}
-        <div
-          className="absolute inset-0"
-          style={{
-            background: activeAgent
-              ? 'linear-gradient(180deg, rgba(4,7,19,0.52) 0%, rgba(4,7,19,0.02) 22%, rgba(4,7,19,0.04) 76%, rgba(4,7,19,0.52) 100%)'
-              : 'linear-gradient(180deg, rgba(4,7,19,0.48) 0%, rgba(4,7,19,0.0) 24%, rgba(4,7,19,0.06) 72%, rgba(4,7,19,0.68) 100%)',
-          }}
+      {/* Default Photorealistic UE5 / MetaHuman AR Stage OR Optional Free-Orbit 3D Mode */}
+      {settings.visualMode === 'threejs' ? (
+        <VirtualOffice3D
+          employees={employees}
+          activeEmployeeId={voicePopupOpen ? activeEmployeeId : null}
+          employeePostures={employeePostures}
+          isListening={isListening}
+          isSpeaking={isSpeaking}
+          speakingLevel={speakingLevel}
+          officeActive={settings.officeActive}
+          fpsTarget={settings.fpsTarget}
+          resetCameraSignal={resetCameraSignal}
+          colleaguePair={colleaguePair}
+          onSelectEmployee={(id) => callEmployee(id, true, false)}
+          onActivityChange={handleActivityChange}
+          onPostureChange={handlePostureChange}
         />
-      </div>
-
-      {/* Subtle Interactive Three.js Floating Hologram Energy Motes */}
-      <UniverseStage3D
-        mode={selectedAgentId ?? 'hub'}
-        activeState={activeStageState}
-        className="pointer-events-none absolute inset-0 z-[1]"
-      />
-
-      {/* Top Row: 4 Compact Holographic Agent Selector Cards */}
-      <div className="no-print relative z-20 shrink-0 px-3 pt-3 sm:px-4 sm:pt-3.5">
-        <AgentCardStrip
-          selectedAgentId={selectedAgentId}
-          agentStates={agentStates}
-          collaborators={collaborators}
-          messageCounts={messageCounts}
-          onSelect={handleSelectAgent}
-        />
-      </div>
-
-      {/* Main Content Area: Hub View OR Selected Agent 1-on-1 Hologram Workspace */}
-      {!activeAgent ? (
-        /* ================= HUB / COLLABORATION UNIVERSE VIEW (1:1 Reference 1) ================= */
-        <div className="relative z-10 flex flex-1 flex-col justify-between gap-4 px-3 py-3 sm:px-4 sm:pb-4">
-          <div className="flex flex-1 flex-col items-stretch justify-between gap-4 lg:flex-row lg:items-center lg:justify-end">
-            {/* Center & left open cleanly so the neon AI AGENTS COLLABORATION sign and Earth globe shine */}
-            <div className="flex-1 text-center lg:hidden">
-              <p className="font-display text-lg font-bold text-white drop-shadow">
-                AI Agent Universe
-              </p>
-              <p className="mt-1 text-[12px] text-slate-200">
-                Suhbat boshlash uchun yuqoridagi agentlardan birini tanlang
-              </p>
-            </div>
-
-            {/* Right Jonli faollik Panel (real backend recentTimeline logs) */}
-            <aside className="agu-holo-panel-subtle w-full rounded-2xl p-3.5 lg:w-[270px] lg:shrink-0">
-              <div className="mb-3 flex items-center justify-between">
-                <h2 className="font-display text-[13px] font-semibold text-white">
-                  Jonli faollik
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void loadContext(true);
-                  }}
-                  disabled={refreshing}
-                  className="inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
-                  <span>Jonli</span>
-                </button>
-              </div>
-
-              {snapshot?.recentTimeline?.length ? (
-                <div className="space-y-2.5">
-                  {snapshot.recentTimeline.slice(0, 4).map((entry) => (
-                    <div
-                      key={entry.id}
-                      className="flex items-start gap-2.5 rounded-xl bg-white/[0.03] p-2"
-                    >
-                      <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-cyan-400/25 bg-cyan-500/10 text-cyan-300">
-                        {entry.module === 'security' ? (
-                          <Shield className="h-3.5 w-3.5" />
-                        ) : (
-                          <Activity className="h-3.5 w-3.5" />
-                        )}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <p className="line-clamp-2 text-[11.5px] leading-snug text-slate-200">
-                          {entry.message}
-                        </p>
-                        <p className="mt-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
-                          {entry.module} · {entry.timestamp.slice(0, 5)}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="py-6 text-center text-[12px] text-slate-400">
-                  Hozircha jonli loglar mavjud emas. Agentlardan birini tanlab suhbat boshlang.
-                </p>
-              )}
-            </aside>
-          </div>
-
-          {/* Bottom Command Bar matching Reference 1 exactly */}
-          <div className="grid grid-cols-1 items-end gap-3 md:grid-cols-12">
-            {/* Jamoa Statistikasi */}
-            <div className="agu-holo-panel-subtle rounded-2xl px-4 py-3 md:col-span-4">
-              <p className="text-[11.5px] font-semibold text-slate-200">
-                Jamoa Statistikasi
-              </p>
-              <div className="mt-2.5 grid grid-cols-3 gap-2">
-                <div className="flex items-center gap-2">
-                  <Users className="h-5 w-5 shrink-0 text-violet-400" />
-                  <div>
-                    <p className="font-display text-base font-bold leading-tight text-white tabular-nums">
-                      4
-                    </p>
-                    <p className="text-[9.5px] text-slate-300">Faol Agentlar</p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
-                  <div>
-                    <p className="font-display text-base font-bold leading-tight text-white tabular-nums">
-                      {snapshot?.messagesTotal ?? 0}
-                    </p>
-                    <p className="text-[9.5px] text-slate-300">Xabarlar</p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Clock className="h-5 w-5 shrink-0 text-sky-400" />
-                  <div>
-                    <p className="font-display text-sm font-bold leading-tight text-white tabular-nums">
-                      {snapshot?.uptimeSeconds
-                        ? formatUptime(snapshot.uptimeSeconds).split(' ')[0]
-                        : '—'}
-                    </p>
-                    <p className="text-[9.5px] text-slate-300">Umumiy Vaqt</p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Center Concentric Glowing Primary Orb CTA */}
-            <div className="flex flex-col items-center justify-end md:col-span-4">
-              <div className="agu-orb-ring">
-                <button
-                  type="button"
-                  onClick={() => handleSelectAgent('commander')}
-                  className="agu-cta-orb flex h-14 w-14 items-center justify-center rounded-full text-white"
-                  aria-label="Yangi vazifa berish"
-                >
-                  <MessageSquare className="h-6 w-6" />
-                </button>
-              </div>
-              <span className="mt-1.5 text-[12px] font-semibold text-white drop-shadow">
-                Yangi Vazifa Berish
-              </span>
-            </div>
-
-            {/* Agentlar Holati + Gemini Pool */}
-            <div className="grid grid-cols-12 gap-2.5 md:col-span-4">
-              <div className="agu-holo-panel-subtle col-span-6 rounded-2xl p-3">
-                <p className="text-[11px] font-semibold text-slate-200">
-                  Agentlar Holati
-                </p>
-                <div className="mt-2 grid grid-cols-3 gap-1 text-[10px]">
-                  <div>
-                    <span className="inline-flex items-center gap-1 text-slate-300">
-                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                      Onlayn
-                    </span>
-                    <p className="mt-0.5 font-display text-sm font-bold text-emerald-300 tabular-nums">
-                      {onlineCount}
-                    </p>
-                  </div>
-                  <div>
-                    <span className="inline-flex items-center gap-1 text-slate-300">
-                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                      Band
-                    </span>
-                    <p className="mt-0.5 font-display text-sm font-bold text-amber-300 tabular-nums">
-                      {busyCount}
-                    </p>
-                  </div>
-                  <div>
-                    <span className="inline-flex items-center gap-1 text-slate-300">
-                      <span className="h-1.5 w-1.5 rounded-full bg-violet-400" />
-                      Oflayn
-                    </span>
-                    <p className="mt-0.5 font-display text-sm font-bold text-violet-300 tabular-nums">
-                      {offlineCount}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="agu-holo-panel-subtle col-span-6 flex items-center gap-2.5 rounded-2xl p-2.5">
-                <img
-                  src={HUB_UNIVERSE_BACKDROP}
-                  alt=""
-                  className="hidden h-12 w-12 shrink-0 rounded-lg border border-sky-300/30 object-cover sm:block"
-                />
-                <div className="flex min-w-0 flex-1 flex-col justify-between">
-                  <p className="truncate text-[11px] font-semibold text-slate-200">
-                    Gemini kalitlar
-                  </p>
-                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-sky-400 to-violet-500 transition-all duration-500"
-                      style={{ width: `${keyHealthPct}%` }}
-                    />
-                  </div>
-                  <div className="mt-1.5 flex items-center justify-between text-[10px]">
-                    <span className="font-mono text-slate-200 tabular-nums">
-                      {activeKeysCount}/{totalEnabledKeys}
-                    </span>
-                    <NavLink
-                      to="/sozlamalar/omniroute"
-                      className="font-medium text-sky-300 hover:text-white"
-                    >
-                      Batafsil
-                    </NavLink>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
       ) : (
-        /* ================= SELECTED AGENT 1-ON-1 HOLOGRAM WORKSPACE ================= */
-        <div
-          className={`agu-perspective-stage relative z-10 flex flex-1 items-stretch gap-4 overflow-hidden px-3 pb-4 pt-3 sm:px-5 lg:px-6 lg:py-4 ${
-            activeAgent.subjectSide === 'right'
-              ? 'lg:flex-row-reverse'
-              : 'lg:flex-row'
-          }`}
-        >
-          {/* Open viewport window keeping the 3D agent face & workstation 100% clear */}
-          <div className="no-print hidden flex-1 flex-col justify-between lg:flex">
-            <div className="flex items-start justify-between">
-              <button
-                type="button"
-                onClick={handleReturnHub}
-                className="agu-holo-panel-subtle inline-flex items-center gap-2 rounded-xl px-3 py-2 text-[12px] font-medium text-slate-200 transition-colors hover:border-cyan-400/50 hover:text-white"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>Markazga qaytish</span>
-              </button>
-            </div>
-
-            {/* Bottom floating Jamoa faoliyati status card (matches image_8048f86f) */}
-            <div className="flex items-end justify-between">
-              <div className="agu-holo-panel-subtle inline-flex items-center gap-3 rounded-2xl px-4 py-2.5">
-                <div className="flex h-8 items-center gap-[3px]" aria-hidden="true">
-                  {[40, 82, 56, 100, 66, 38].map((h, i) => (
-                    <span
-                      key={i}
-                      className="agu-wave-bar w-[3px] rounded-full"
-                      style={{
-                        height: `${h}%`,
-                        background:
-                          i % 2 === 0 ? activeAgent.accentHex : activeAgent.secondaryHex,
-                        animationDelay: `${i * 0.14}s`,
-                      }}
-                    />
-                  ))}
-                </div>
-                <div>
-                  <p className="text-[12px] font-semibold text-white">
-                    Jamoa faoliyati
-                  </p>
-                  <p className="flex items-center gap-1.5 text-[11px] text-emerald-300">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                    <span>
-                      {collaborators.length > 0
-                        ? `${collaborators.length + 1} agent hamkorlikda`
-                        : `${onlineCount + busyCount} agent hozirda ishlamoqda...`}
-                    </span>
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Right/Left Side Translucent Hologram Chat Panel */}
-          {!panelHidden ? (
-            <div className="flex h-full min-h-[460px] w-full flex-col lg:w-auto lg:shrink-0">
-              <div className="mb-2 flex items-center justify-between lg:hidden">
-                <button
-                  type="button"
-                  onClick={handleReturnHub}
-                  className="agu-holo-panel-subtle inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] text-slate-200"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>Markaz</span>
-                </button>
-                <span className="text-[11.5px] text-slate-300">
-                  {activeAgent.workspaceName}
-                </span>
-              </div>
-              <HologramChatPanel
-                agent={activeAgent}
-                agentState={activeStageState}
-                messages={threads[activeAgent.id]}
-                loadingMessages={loadingMessages}
-                draft={drafts[activeAgent.id]}
-                sending={sendingByAgent[activeAgent.id]}
-                streamingMsgId={streamingMsgId}
-                streamingText={streamingText}
-                userPhotoUrl={user?.photoUrl}
-                activeKeysCount={activeKeysCount}
-                cooldownKeysCount={cooldownKeysCount}
-                loadingContext={loadingContext}
-                collaborators={collaborators.filter((c) => c !== activeAgent.id)}
-                panelSize={panelSize}
-                fullScreen={fullScreen}
-                speakingId={speakingId}
-                speakingLoadingId={speakingLoadingId}
-                ttsSnapshot={ttsSnapshot}
-                localAttachments={localAttachments}
-                onDraftChange={(val) =>
-                  setDrafts((prev) => ({ ...prev, [activeAgent.id]: val }))
-                }
-                onSend={(text, atts) => {
-                  void sendToAgent(activeAgent.id, text, atts, false);
-                }}
-                onRegenerate={(promptText) => {
-                  void sendToAgent(activeAgent.id, promptText, [], true);
-                }}
-                onClearThread={handleClearActiveThread}
-                onInviteCollaborator={handleInviteCollaborator}
-                onSwitchAgent={handleSelectAgent}
-                onListeningChange={(isListening) =>
-                  setListeningAgent(isListening ? activeAgent.id : null)
-                }
-                onToggleSpeech={handleToggleSpeech}
-                onToggleSize={() =>
-                  setPanelSize((s) => (s === 'normal' ? 'wide' : 'normal'))
-                }
-                onToggleFullScreen={() => setFullScreen((v) => !v)}
-                onHidePanel={() => setPanelHidden(true)}
-                onOpenVoiceLab={() => setVoiceLabOpen(true)}
-                onNotify={onNotify}
-              />
-            </div>
-          ) : (
-            <div className="no-print flex items-end justify-end self-end">
-              <button
-                type="button"
-                onClick={() => setPanelHidden(false)}
-                className="agu-send-btn inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold text-white shadow-xl"
-              >
-                <PanelRightOpen className="h-4 w-4" />
-                <span>Chat panelni ochish</span>
-              </button>
-            </div>
-          )}
-        </div>
+        <PhotorealOfficeStage
+          employees={employees}
+          activeEmployeeId={activeEmployeeId}
+          focusedView={focusedView}
+          isListening={isListening}
+          isSpeaking={isSpeaking}
+          speakingLevel={speakingLevel}
+          officeActive={settings.officeActive}
+          resetCameraSignal={resetCameraSignal}
+          colleaguePair={colleaguePair}
+          onSelectEmployee={(id) => callEmployee(id, true, true)}
+          onReturnToHub={() => setFocusedView(false)}
+        />
       )}
 
-      <UzbekVoiceLabModal
-        open={voiceLabOpen}
-        activeAgentId={selectedAgentId || 'commander'}
-        preferredVoice={preferredVoice}
-        onPreferredVoiceChange={(next) => {
-          setPreferredVoice(next);
-          try {
-            window.localStorage.setItem('agu_preferred_tts_voice', next);
-          } catch {
-            // ignore storage errors
-          }
-          onNotify(
-            'success',
-            next === 'auto'
-              ? 'Har bir agent o‘z ovozidan foydalanadi.'
-              : `${next} ovozi barcha agentlar uchun standart qilib belgilandi.`
-          );
+      {/* Subtle radial edge vignette matching atmospheric reference */}
+      <div
+        className="pointer-events-none absolute inset-0 z-[2] bg-[radial-gradient(ellipse_at_center,transparent_58%,rgba(5,9,22,0.55)_100%)]"
+        aria-hidden="true"
+      />
+
+      {/* 1:1 Dark Glassmorphism HUD Overlay */}
+      <VirtualOfficeHUD
+        now={now}
+        weather={weather}
+        employees={employees}
+        employeeActivities={employeeActivities}
+        employeePostures={employeePostures}
+        activeEmployeeId={activeEmployeeId}
+        tasks={tasks}
+        unreadNotifications={unreadNotifications}
+        settings={settings}
+        isFullscreen={isFullscreen}
+        isListening={isListening}
+        isSpeaking={isSpeaking}
+        voicePopupOpen={voicePopupOpen}
+        voiceHeadline={voiceHeadline}
+        voiceSubtitle={voiceSubtitle}
+        audioLevel={audioLevel}
+        quickDraft={quickDraft}
+        sendingAi={sendingAi}
+        activeDock={activeDock}
+        onQuickDraftChange={setQuickDraft}
+        onQuickSend={handleQuickSend}
+        onToggleOfficeActive={() =>
+          setSettings((prev) => ({ ...prev, officeActive: !prev.officeActive }))
+        }
+        onSelectEmployee={(id) => callEmployee(id, true)}
+        onToggleTask={handleToggleTask}
+        onOpenTasksModal={() => {
+          setActiveDock('tasks');
+          setTasksOpen(true);
         }}
-        onClose={() => setVoiceLabOpen(false)}
-        onNotify={onNotify}
+        onOpenAnalytics={() => setAnalyticsOpen(true)}
+        onToggleNotifications={() => setNotificationsOpen((v) => !v)}
+        onOpenSettings={() => {
+          setActiveDock('settings');
+          setSettingsOpen(true);
+        }}
+        onToggleFullscreen={() => {
+          void handleToggleFullscreen();
+        }}
+        onToggleMic={handleToggleMic}
+        onCloseVoicePopup={() => {
+          stopSpeaking();
+          stopListening();
+          setVoicePopupOpen(false);
+          setFocusedView(false);
+        }}
+        onSelectDock={handleSelectDock}
+      />
+
+      {/* Modals & Popovers */}
+      <NotificationsPopover
+        open={notificationsOpen}
+        notifications={notifications}
+        onMarkAllRead={() =>
+          setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+        }
+        onClose={() => setNotificationsOpen(false)}
+      />
+
+      <HistoryChatModal
+        open={historyOpen}
+        employees={employees}
+        activeEmployeeId={activeEmployeeId ?? employees[0]?.id ?? 'javlon'}
+        messages={messages}
+        colleagueLogs={colleagueLogs}
+        sending={sendingAi}
+        onSelectEmployee={(id) => setActiveEmployeeId(id)}
+        onSendMessage={(empId, text) => {
+          void handleSendToEmployee(empId, text, 'text');
+        }}
+        onSpeakMessage={(empId, text) => {
+          const emp = employees.find((e) => e.id === empId);
+          if (emp) void speakForEmployee(emp, text);
+        }}
+        onTriggerTeamChat={handleTriggerTeamChat}
+        onClearEmployeeHistory={(empId) => {
+          setMessages((prev) => prev.filter((m) => m.employeeId !== empId));
+          onNotify?.('info', 'Suhbat tarixi tozalandi.');
+        }}
+        onClose={() => {
+          setHistoryOpen(false);
+          setActiveDock('mic');
+        }}
+      />
+
+      <TasksModal
+        open={tasksOpen}
+        tasks={tasks}
+        employees={employees}
+        onToggleTask={handleToggleTask}
+        onAddTask={handleAddTask}
+        onDeleteTask={handleDeleteTask}
+        onClose={() => {
+          setTasksOpen(false);
+          setActiveDock('mic');
+        }}
+      />
+
+      <AgentsAdminModal
+        open={agentsAdminOpen}
+        employees={employees}
+        onSaveEmployee={(updated) => {
+          setEmployees((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
+          onNotify?.('success', `${updated.name} ma’lumotlari saqlandi.`);
+        }}
+        onAddEmployee={(created) => {
+          setEmployees((prev) => [...prev.slice(0, 9), created]);
+          pushNotification('Yangi xodim qo‘shildi', `${created.name} — ${created.role}`, 'success');
+          onNotify?.('success', `${created.name} ofisga qo‘shildi.`);
+        }}
+        onDeleteEmployee={(id) => {
+          setEmployees((prev) => prev.filter((e) => e.id !== id));
+          if (activeEmployeeId === id) {
+            setActiveEmployeeId(employees.find((e) => e.id !== id)?.id ?? null);
+          }
+          onNotify?.('info', 'Xodim ro‘yxatdan o‘chirildi.');
+        }}
+        onCallEmployee={(id) => callEmployee(id, true)}
+        onClose={() => {
+          setAgentsAdminOpen(false);
+          setActiveDock('mic');
+        }}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        settings={settings}
+        onChange={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+        onResetCamera={() => setResetCameraSignal((n) => n + 1)}
+        onClose={() => {
+          setSettingsOpen(false);
+          setActiveDock('mic');
+        }}
+      />
+
+      <AnalyticsModal
+        open={analyticsOpen}
+        employees={employees}
+        tasks={tasks}
+        messages={messages}
+        colleagueLogs={colleagueLogs}
+        snapshot={snapshot}
+        onClose={() => setAnalyticsOpen(false)}
       />
     </div>
   );
