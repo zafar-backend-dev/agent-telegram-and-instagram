@@ -157,7 +157,14 @@ function AppLayout({
     const parts = pathname.split('/').filter(Boolean);
     if (parts.length === 0) return ['Bosh sahifa'];
     if (parts[0] === 'agent-chat') {
-      return ['Agent Chat', 'Interaktiv Operatsiyalar & Hisobotlar'];
+      const agentLabels: Record<string, string> = {
+        commander: 'Farhod Karimov',
+        analyst: 'Shaxnoza Rahimova',
+        scout: 'Diyorbek Aliev',
+        sentinel: 'Madina Umarova',
+      };
+      const agentLabel = parts[1] ? agentLabels[parts[1]] : undefined;
+      return agentLabel ? ['Agent Chat', agentLabel] : ['Agent Chat'];
     }
     const match = NAV_ITEMS.find(
       (i) => i.path !== '/' && pathname.startsWith(`/${i.path.split('/')[1]}`)
@@ -1032,6 +1039,10 @@ export default function App() {
 
         <Route
           path="agent-chat"
+          element={<AgentChatView onNotify={pushToast} />}
+        />
+        <Route
+          path="agent-chat/:agentId"
           element={<AgentChatView onNotify={pushToast} />}
         />
 

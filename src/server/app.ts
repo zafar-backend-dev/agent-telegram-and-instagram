@@ -45,6 +45,13 @@ import {
 } from '../db/agentSecrets.ts';
 import { callSingleGeminiKey, generateAiReplyWithFailover } from './aiRouter.ts';
 import {
+  ALLOWED_TTS_VOICES,
+  planUzbekSpeech,
+  synthesizeUzbekSpeechChunk,
+  synthesizeUzbekSpeechWithFailover,
+} from './uzbekTts.ts';
+import { TTS_LIMITS } from './uzbekTtsChunker.ts';
+import {
   connectWithStringSession,
   disconnectTelegramAccount,
   fetchTelegramAvailableReactions,
@@ -1427,7 +1434,15 @@ export function createApiApp(): express.Express {
   app.get('/api/agent-chat/messages', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { userId } = await resolveAuthUser(req);
-      const messages = await listAgentChatMessagesForUser(userId, 100);
+      const rawAgent = typeof req.query.agentId === 'string' ? req.query.agentId : '';
+      const agentId: AgentPersonaId | undefined =
+        rawAgent === 'commander' ||
+        rawAgent === 'analyst' ||
+        rawAgent === 'scout' ||
+        rawAgent === 'sentinel'
+          ? rawAgent
+          : undefined;
+      const messages = await listAgentChatMessagesForUser(userId, 300, agentId);
       res.json({ ok: true, messages });
     } catch (error) {
       sendDbError(res, error);
@@ -1437,7 +1452,15 @@ export function createApiApp(): express.Express {
   app.delete('/api/agent-chat/messages', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { userId } = await resolveAuthUser(req);
-      await clearAgentChatMessagesForUser(userId);
+      const rawAgent = typeof req.query.agentId === 'string' ? req.query.agentId : '';
+      const agentId: AgentPersonaId | undefined =
+        rawAgent === 'commander' ||
+        rawAgent === 'analyst' ||
+        rawAgent === 'scout' ||
+        rawAgent === 'sentinel'
+          ? rawAgent
+          : undefined;
+      await clearAgentChatMessagesForUser(userId, agentId);
       res.json({ ok: true });
     } catch (error) {
       sendDbError(res, error);
@@ -1551,6 +1574,7 @@ export function createApiApp(): express.Express {
         role: 'user',
         text: message,
         timestamp: nowLabel,
+        agentId: activeAgent,
       });
 
       if (!aiResult.ok) {
@@ -1606,6 +1630,330 @@ export function createApiApp(): express.Express {
       sendDbError(res, error);
     }
   });
+
+  const parseTtsAgentAndVoice = (body: Record<string, unknown>) => {
+    const rawAgent = typeof body.agentId === 'string' ? body.agentId.trim() : 'commander';
+    const agentId: AgentPersonaId =
+      rawAgent === 'commander' ||
+      rawAgent === 'analyst' ||
+      rawAgent === 'scout' ||
+      rawAgent === 'sentinel'
+        ? rawAgent
+        : 'commander';
+    const rawVoice = typeof body.voice === 'string' ? body.voice.trim() : undefined;
+    const voiceOverride =
+      rawVoice && ALLOWED_TTS_VOICES.includes(rawVoice as (typeof ALLOWED_TTS_VOICES)[number])
+        ? rawVoice
+        : undefined;
+    return { agentId, voiceOverride };
+  };
+
+  // Plan unlimited-length Uzbek text into smart chunks + report user-scoped cache hits
+  app.post(
+    '/api/agent-chat/tts/plan',
+    express.json({ limit: '2mb' }),
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const { userId } = await resolveAuthUser(req);
+        const body = (req.body || {}) as Record<string, unknown>;
+        const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (!text) {
+          res.status(400).json({ ok: false, message: 'Ovozga aylantirish uchun matn kiriting.' });
+          return;
+        }
+        if (text.length > TTS_LIMITS.maxPlanChars) {
+          res.status(400).json({
+            ok: false,
+            message: `Bir martalik rejalash uchun maksimal ${TTS_LIMITS.maxPlanChars.toLocaleString('uz-UZ')} belgi qabul qilinadi.`,
+          });
+          return;
+        }
+        const { agentId, voiceOverride } = parseTtsAgentAndVoice(body);
+        const plan = planUzbekSpeech({ userId, text, agentId, voiceOverride });
+        if (plan.totalChunks === 0) {
+          res.status(400).json({ ok: false, message: 'Matn bo‘sh yoki faqat belgilardan iborat.' });
+          return;
+        }
+        res.json({ ok: true, data: plan });
+      } catch (error) {
+        sendDbError(res, error);
+      }
+    }
+  );
+
+  // Synthesize one chunk with client-disconnect abort cancellation
+  app.post('/api/agent-chat/tts/chunk', requireAuth, async (req: AuthRequest, res: Response) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+    try {
+      const { userId } = await resolveAuthUser(req);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!text) {
+        res.status(400).json({ ok: false, code: 'empty', retryable: false, message: 'Matn qismi bo‘sh.' });
+        return;
+      }
+      if (text.length > 8000) {
+        // Still refuse absurd single-chunk payload attacks; normal callers use /plan
+        res.status(400).json({
+          ok: false,
+          code: 'too_long',
+          retryable: false,
+          message: 'Bitta chunk juda katta. Avval /api/agent-chat/tts/plan orqali qismlarga ajrating.',
+        });
+        return;
+      }
+      const { agentId, voiceOverride } = parseTtsAgentAndVoice(body);
+      const alreadyNormalized = Boolean(body.alreadyNormalized);
+
+      const result = await synthesizeUzbekSpeechChunk({
+        userId,
+        text,
+        agentId,
+        voiceOverride,
+        alreadyNormalized,
+        signal: abortController.signal,
+      });
+
+      if (abortController.signal.aborted || res.writableEnded) return;
+
+      if (!result.ok) {
+        res.status(result.status || 502).json({
+          ok: false,
+          code: result.code,
+          retryable: result.retryable,
+          message: result.message,
+          model: result.model,
+          normalizedText: result.normalizedText,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        data: {
+          audioBase64: result.audioBase64,
+          mimeType: result.mimeType,
+          model: result.model,
+          voice: result.voice,
+          normalizedText: result.normalizedText,
+          style: result.style,
+          keyLabel: result.keyLabel,
+          latencyMs: result.latencyMs,
+          cacheHit: result.cacheHit,
+          splitParts: result.splitParts,
+          wavMeta: result.wavMeta,
+        },
+      });
+    } catch (error) {
+      if (!res.writableEnded) sendDbError(res, error);
+    } finally {
+      res.off('close', onClose);
+    }
+  });
+
+  // Real SSE progress stream for long-text TTS (first chunk priority + sequential background)
+  app.post(
+    '/api/agent-chat/tts/stream',
+    express.json({ limit: '2mb' }),
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+      };
+      res.on('close', onClose);
+
+      try {
+        const { userId } = await resolveAuthUser(req);
+        const body = (req.body || {}) as Record<string, unknown>;
+        const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (!text) {
+          res.status(400).json({ ok: false, message: 'Ovozga aylantirish uchun matn kiriting.' });
+          return;
+        }
+        if (text.length > TTS_LIMITS.maxPlanChars) {
+          res.status(400).json({
+            ok: false,
+            message: `Bir martalik oqim uchun maksimal ${TTS_LIMITS.maxPlanChars.toLocaleString('uz-UZ')} belgi qabul qilinadi.`,
+          });
+          return;
+        }
+        const { agentId, voiceOverride } = parseTtsAgentAndVoice(body);
+        const startIndex = Math.max(0, Math.floor(Number(body.startIndex) || 0));
+
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.flushHeaders?.();
+
+        const sendEvent = (event: string, data: unknown) => {
+          if (res.writableEnded || abortController.signal.aborted) return;
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+
+        sendEvent('progress', { stage: 'analyzing', completed: 0, total: 0 });
+        const plan = planUzbekSpeech({ userId, text, agentId, voiceOverride });
+        if (plan.totalChunks === 0) {
+          sendEvent('error', {
+            code: 'empty',
+            retryable: false,
+            message: 'Ovozga aylantirish uchun matn bo‘sh.',
+          });
+          res.end();
+          return;
+        }
+        sendEvent('plan', {
+          model: plan.model,
+          voice: plan.voice,
+          totalChunks: plan.totalChunks,
+          totalChars: plan.totalChars,
+          totalBytes: plan.totalBytes,
+          cachedCount: plan.cachedCount,
+        });
+
+        let completed = 0;
+        for (let i = startIndex; i < plan.chunks.length; i++) {
+          if (abortController.signal.aborted || res.writableEnded) break;
+          const chunk = plan.chunks[i];
+          sendEvent('progress', {
+            stage: 'generating',
+            index: chunk.index,
+            completed,
+            total: plan.totalChunks,
+          });
+          const result = await synthesizeUzbekSpeechChunk({
+            userId,
+            text: chunk.text,
+            agentId,
+            voiceOverride: plan.voice,
+            alreadyNormalized: true,
+            signal: abortController.signal,
+          });
+          if (abortController.signal.aborted || res.writableEnded) break;
+          if (!result.ok) {
+            sendEvent('error', {
+              index: chunk.index,
+              code: result.code,
+              retryable: result.retryable,
+              message: result.message,
+              completed,
+              total: plan.totalChunks,
+            });
+            break;
+          }
+          completed += 1;
+          sendEvent('chunk', {
+            index: chunk.index,
+            text: chunk.text,
+            audioBase64: result.audioBase64,
+            mimeType: result.mimeType,
+            voice: result.voice,
+            model: result.model,
+            latencyMs: result.latencyMs,
+            cacheHit: result.cacheHit,
+            splitParts: result.splitParts,
+            wavMeta: result.wavMeta,
+            completed,
+            total: plan.totalChunks,
+          });
+        }
+
+        if (!abortController.signal.aborted && !res.writableEnded) {
+          sendEvent('done', { completed, total: plan.totalChunks });
+          res.end();
+        }
+      } catch (error) {
+        if (!res.headersSent) {
+          sendDbError(res, error);
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
+
+  // Backward-compatible unary endpoint: automatically chunks & merges long text (no 2400-char rejection)
+  app.post(
+    '/api/agent-chat/tts',
+    express.json({ limit: '2mb' }),
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+      };
+      res.on('close', onClose);
+      try {
+        const { userId } = await resolveAuthUser(req);
+        const body = (req.body || {}) as Record<string, unknown>;
+        const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (!text) {
+          res.status(400).json({ ok: false, message: 'Ovozga aylantirish uchun matn kiriting.' });
+          return;
+        }
+        if (text.length > 50_000) {
+          res.status(400).json({
+            ok: false,
+            code: 'use_stream',
+            message:
+              '50 000 belgidan uzun matnlar uchun avtomatik bo‘lakli oqim (/api/agent-chat/tts/plan + /chunk) dan foydalaning.',
+          });
+          return;
+        }
+
+        const { agentId, voiceOverride } = parseTtsAgentAndVoice(body);
+        const result = await synthesizeUzbekSpeechWithFailover({
+          userId,
+          text,
+          agentId,
+          voiceOverride,
+          signal: abortController.signal,
+        });
+
+        if (abortController.signal.aborted || res.writableEnded) return;
+
+        if (!result.ok) {
+          res.status(result.status || 502).json({
+            ok: false,
+            code: result.code,
+            retryable: result.retryable,
+            message: result.message,
+            model: result.model,
+            normalizedText: result.normalizedText,
+          });
+          return;
+        }
+
+        res.json({
+          ok: true,
+          data: {
+            audioBase64: result.audioBase64,
+            mimeType: result.mimeType,
+            model: result.model,
+            voice: result.voice,
+            normalizedText: result.normalizedText,
+            style: result.style,
+            keyLabel: result.keyLabel,
+            latencyMs: result.latencyMs,
+            cacheHit: result.cacheHit,
+            splitParts: result.splitParts,
+            wavMeta: result.wavMeta,
+          },
+        });
+      } catch (error) {
+        if (!res.writableEnded) sendDbError(res, error);
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
 
   app.delete(
     '/api/memory/conversations',

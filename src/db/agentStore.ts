@@ -1427,18 +1427,26 @@ export async function saveUiPrefsForUser(
 
 export async function listAgentChatMessagesForUser(
   userId: number,
-  maxItems = 100
+  maxItems = 300,
+  agentId?: AgentPersonaId
 ): Promise<AgentChatMessage[]> {
   if (!isDatabaseConfigured) {
-    return memGetAgentChatMessages(userId).slice(-maxItems);
+    const all = memGetAgentChatMessages(userId);
+    const filtered = agentId ? all.filter((m) => m.agentId === agentId) : all;
+    return filtered.slice(-maxItems);
   }
   try {
-    const rows = await db
+    const whereClause = agentId
+      ? and(eq(agentChatMessages.userId, userId), eq(agentChatMessages.agentId, agentId))
+      : eq(agentChatMessages.userId, userId);
+    const rowsDesc = await db
       .select()
       .from(agentChatMessages)
-      .where(eq(agentChatMessages.userId, userId))
-      .orderBy(asc(agentChatMessages.id));
-    return rows.slice(-maxItems).map((r) => ({
+      .where(whereClause)
+      .orderBy(desc(agentChatMessages.id))
+      .limit(Math.max(1, Math.min(500, maxItems)));
+    const rows = rowsDesc.reverse();
+    return rows.map((r) => ({
       id: r.externalId,
       role: r.role === 'assistant' ? 'assistant' : 'user',
       text: r.text,
@@ -1474,8 +1482,8 @@ export async function appendAgentChatMessageForUser(
   if (!isDatabaseConfigured) {
     const list = memGetAgentChatMessages(userId);
     list.push({ ...msg });
-    if (list.length > 200) {
-      list.splice(0, list.length - 200);
+    if (list.length > 600) {
+      list.splice(0, list.length - 600);
     }
     return;
   }
@@ -1504,14 +1512,25 @@ export async function appendAgentChatMessageForUser(
   }
 }
 
-export async function clearAgentChatMessagesForUser(userId: number): Promise<void> {
+export async function clearAgentChatMessagesForUser(
+  userId: number,
+  agentId?: AgentPersonaId
+): Promise<void> {
   if (!isDatabaseConfigured) {
     const list = memGetAgentChatMessages(userId);
-    list.length = 0;
+    if (!agentId) {
+      list.length = 0;
+    } else {
+      const kept = list.filter((m) => m.agentId !== agentId);
+      list.splice(0, list.length, ...kept);
+    }
     return;
   }
   try {
-    await db.delete(agentChatMessages).where(eq(agentChatMessages.userId, userId));
+    const whereClause = agentId
+      ? and(eq(agentChatMessages.userId, userId), eq(agentChatMessages.agentId, agentId))
+      : eq(agentChatMessages.userId, userId);
+    await db.delete(agentChatMessages).where(whereClause);
   } catch (error) {
     throw dbError('clearAgentChatMessagesForUser', error);
   }

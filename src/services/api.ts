@@ -544,6 +544,173 @@ export async function sendAgentChatMessage(payload: {
   }
 }
 
+export interface TtsWavMeta {
+  validWav: boolean;
+  byteLength: number;
+  sampleRate: number | null;
+  channels: number | null;
+  bitsPerSample: number | null;
+  durationSec: number | null;
+}
+
+export interface TtsPlanChunk {
+  index: number;
+  text: string;
+  charLength: number;
+  byteLength: number;
+  charStart: number;
+  charEnd: number;
+  paragraphBreakAfter: boolean;
+  cached: boolean;
+}
+
+export interface TtsPlanData {
+  model: string;
+  voice: string;
+  langVersion: string;
+  totalChars: number;
+  totalBytes: number;
+  totalChunks: number;
+  cachedCount: number;
+  chunks: TtsPlanChunk[];
+}
+
+export interface TtsChunkResponseData {
+  audioBase64: string;
+  mimeType: string;
+  model: string;
+  voice: string;
+  normalizedText: string;
+  style: string;
+  keyLabel: string;
+  latencyMs: number;
+  cacheHit?: boolean;
+  splitParts?: number;
+  wavMeta?: TtsWavMeta;
+}
+
+export async function planAgentSpeech(
+  payload: {
+    text: string;
+    agentId: import('../types').AgentPersonaId;
+    voice?: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+  },
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  message?: string;
+  data?: TtsPlanData;
+}> {
+  try {
+    const res = await apiFetch('/api/agent-chat/tts/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const data = await res.json();
+    if (!res.ok || data?.ok === false) {
+      return {
+        ok: false,
+        message: data?.message || 'Matnni qismlarga ajratib bo‘lmadi.',
+      };
+    }
+    return { ok: true, data: data?.data };
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') {
+      return { ok: false, message: 'Bekor qilindi.' };
+    }
+    return { ok: false, message: 'Ovoz serveriga ulanib bo‘lmadi.' };
+  }
+}
+
+export async function synthesizeAgentSpeechChunk(
+  payload: {
+    text: string;
+    agentId: import('../types').AgentPersonaId;
+    voice?: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+    alreadyNormalized?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  status?: number;
+  code?: string;
+  retryable?: boolean;
+  message?: string;
+  aborted?: boolean;
+  data?: TtsChunkResponseData;
+}> {
+  try {
+    const res = await apiFetch('/api/agent-chat/tts/chunk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const data = await res.json();
+    if (!res.ok || data?.ok === false) {
+      return {
+        ok: false,
+        status: res.status,
+        code: data?.code,
+        retryable: Boolean(data?.retryable),
+        message: data?.message || 'O‘zbekcha ovoz yaratib bo‘lmadi.',
+      };
+    }
+    return { ok: true, data: data?.data };
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') {
+      return { ok: false, aborted: true, retryable: false, message: 'Bekor qilindi.' };
+    }
+    return {
+      ok: false,
+      retryable: true,
+      code: 'network',
+      message: 'Internet yoki server aloqasi uzildi. Tayyor qismlar saqlandi.',
+    };
+  }
+}
+
+export async function synthesizeAgentSpeech(
+  payload: {
+    text: string;
+    agentId: import('../types').AgentPersonaId;
+    voice?: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+  },
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  code?: string;
+  retryable?: boolean;
+  message?: string;
+  data?: TtsChunkResponseData;
+}> {
+  try {
+    const res = await apiFetch('/api/agent-chat/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const data = await res.json();
+    if (!res.ok || data?.ok === false) {
+      return {
+        ok: false,
+        code: data?.code,
+        retryable: Boolean(data?.retryable),
+        message: data?.message || 'O‘zbekcha ovoz yaratib bo‘lmadi.',
+      };
+    }
+    return { ok: true, data: data?.data };
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') {
+      return { ok: false, message: 'Bekor qilindi.' };
+    }
+    return { ok: false, retryable: true, message: 'Ovoz serveriga ulanib bo‘lmadi.' };
+  }
+}
+
 export async function saveUiPrefs(patch: {
   sidebarCollapsed?: boolean;
 }): Promise<boolean> {
@@ -559,12 +726,15 @@ export async function saveUiPrefs(patch: {
   }
 }
 
-export async function fetchAgentChatMessages(): Promise<{
+export async function fetchAgentChatMessages(
+  agentId?: import('../types').AgentPersonaId
+): Promise<{
   ok: boolean;
   messages: import('../types').AgentChatMessage[];
 }> {
   try {
-    const res = await apiFetch('/api/agent-chat/messages', { method: 'GET' });
+    const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
+    const res = await apiFetch(`/api/agent-chat/messages${query}`, { method: 'GET' });
     if (!res.ok) return { ok: false, messages: [] };
     const data = (await res.json()) as {
       ok?: boolean;
@@ -579,9 +749,12 @@ export async function fetchAgentChatMessages(): Promise<{
   }
 }
 
-export async function clearAgentChatMessages(): Promise<boolean> {
+export async function clearAgentChatMessages(
+  agentId?: import('../types').AgentPersonaId
+): Promise<boolean> {
   try {
-    const res = await apiFetch('/api/agent-chat/messages', { method: 'DELETE' });
+    const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
+    const res = await apiFetch(`/api/agent-chat/messages${query}`, { method: 'DELETE' });
     return res.ok;
   } catch {
     return false;
