@@ -7,6 +7,7 @@ export type NavSection =
   | 'logs'
   | 'report'
   | 'agent-chat'
+  | 'tasks'
   | 'database'
   | 'settings';
 
@@ -411,4 +412,26 @@ export interface DatabaseConfigPublic {
   tableCount?: number;
   tables: DatabaseTableStat[];
   errorMessage?: string;
+}
+
+export type IntegrationPlatform = 'telegram' | 'instagram' | 'youtube';
+export type TelegramIntegrationMode = 'bot_token' | 'session';
+
+export interface UserIntegrationItem {
+  platform: IntegrationPlatform;
+  status: 'connected' | 'disconnected' | 'coming_soon' | 'error';
+  connected: boolean;
+  mode?: TelegramIntegrationMode;
+  accountName?: string;
+  username?: string;
+  phoneMasked?: string;
+  tokenMask?: string;
+  runtimeOnline?: boolean;
+  updatedAt: string | null;
+}
+
+export interface UserIntegrationsMap {
+  telegram: UserIntegrationItem;
+  instagram: UserIntegrationItem;
+  youtube: UserIntegrationItem;
 }

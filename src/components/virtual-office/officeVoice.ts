@@ -1,14 +1,15 @@
 import { streamAgentSpeechPcm, synthesizeAgentSpeech } from '../../services/api';
 import type { EmployeePosture, SupportedLang, VirtualEmployee } from './types';
 
-const LANG_BCP47: Record<SupportedLang, string> = {
-  uz: 'uz-UZ',
-  tr: 'tr-TR',
-  ru: 'ru-RU',
-  en: 'en-US',
-};
-
 export type EmployeePhysicalCommand = 'stand' | 'walk' | 'return';
+
+export interface TtsErrorInfo {
+  status?: number;
+  code: 'auth' | 'busy' | 'quota' | 'network' | 'empty' | 'autoplay' | 'upstream';
+  title: string;
+  apiMessage?: string;
+  timestamp: string;
+}
 
 /** Detect natural Uzbek (Latin & Cyrillic) physical office commands immediately on client */
 export function parseEmployeeCommand(transcript: string): EmployeePhysicalCommand | null {
@@ -20,7 +21,6 @@ export function parseEmployeeCommand(transcript: string): EmployeePhysicalComman
     .trim();
   if (!s) return null;
 
-  // Return to desk & sit down
   if (
     /(bor ishingga|ishingga qayt|ishga qayt|stolingga qayt|joyingga qayt|joyingga bor|o'tir|otir|qaytib o'tir|бор ишингга|ишингга қайт|ишга қайт|жойингга қайт|ўтир|утир)/.test(
       s
@@ -29,7 +29,6 @@ export function parseEmployeeCommand(transcript: string): EmployeePhysicalComman
     return 'return';
   }
 
-  // Walk closer to boss
   if (
     /(oldimga kel|bu yoqqa kel|mening oldimga|yaqinroq kel|yaqinlash|kel bu yoqqa|yur oldimga|олдимга кел|бу ёққа кел|яқинлаш|юр олдимга)/.test(
       s
@@ -38,7 +37,6 @@ export function parseEmployeeCommand(transcript: string): EmployeePhysicalComman
     return 'walk';
   }
 
-  // Stand up at desk
   if (
     /(o'rningdan tur|orningdan tur|tur o'rningdan|tik tur|tikka tur|o'rnidan tur|\btur\b|ўрнингдан тур|урнингдан тур|тик тур|\bтур\b)/.test(
       s
@@ -50,7 +48,7 @@ export function parseEmployeeCommand(transcript: string): EmployeePhysicalComman
   return null;
 }
 
-/** Instant natural Uzbek reply when executing a physical command so voice + motion stay synced */
+/** Instant natural Uzbek reply when executing a physical command */
 export function getCommandAckReply(
   emp: VirtualEmployee,
   cmd: EmployeePhysicalCommand
@@ -66,33 +64,6 @@ export function getCommandAckReply(
     : `Xo‘p bo‘ladi, xo‘jayin! Stolimga qaytib ishimni davom ettiraman.`;
 }
 
-/** Normalize spoken names across Latin/Cyrillic speech transcripts */
-export function matchCalledEmployee(
-  transcript: string,
-  employees: VirtualEmployee[]
-): VirtualEmployee | null {
-  const clean = transcript.toLowerCase().trim();
-  if (!clean) return null;
-
-  const aliases: Record<string, string[]> = {
-    javlon: ['javlon', 'жавлон', 'javlan', 'javlonbek', 'жавлонбек'],
-    madina: ['madina', 'мадина', 'madeena', 'madinaxon', 'мадинахон'],
-    sardor: ['sardor', 'сардор', 'sardorbek', 'сардорбек'],
-    aziz: ['aziz', 'азиз', 'azizbek', 'азизбек'],
-  };
-
-  for (const emp of employees) {
-    const baseName = emp.name.toLowerCase();
-    const candidates = [baseName, ...(aliases[emp.id] ?? []), ...(aliases[baseName] ?? [])];
-    for (const token of candidates) {
-      if (token.length >= 3 && clean.includes(token)) {
-        return emp;
-      }
-    }
-  }
-  return null;
-}
-
 /** Helper to map posture -> readable Uzbek status label */
 export function postureLabel(posture?: EmployeePosture): string | null {
   if (posture === 'standing') return 'Tik turibdi';
@@ -101,376 +72,596 @@ export function postureLabel(posture?: EmployeePosture): string | null {
   return null;
 }
 
-/** Decode base64 little-endian Int16 PCM into normalized Float32Array */
-function decodePcm16Base64(base64: string): { samples: Float32Array; rms: number } {
+const ALLOWED_GEMINI_VOICES = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
+
+// Agent voice profile mapping (matches server AGENT_VOICE_MAP exactly):
+// Javlon (commander) -> Charon (male leader)
+// Madina (analyst)   -> Zephyr (20 y.o. female)
+// Aziz (scout)       -> Puck (male)
+// Sardor (sentinel)  -> Fenrir (male)
+function resolveGeminiVoice(
+  employee: VirtualEmployee
+): 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr' {
+  if (employee.id === 'madina' || employee.personaId === 'analyst' || employee.gender === 'female') {
+    return 'Zephyr';
+  }
+  if (ALLOWED_GEMINI_VOICES.has(employee.voiceName)) {
+    return employee.voiceName as 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+  }
+  if (employee.id === 'aziz' || employee.personaId === 'scout') return 'Puck';
+  if (employee.id === 'sardor' || employee.personaId === 'sentinel') return 'Fenrir';
+  return 'Charon';
+}
+
+let userHasInteracted = false;
+let sharedAudioCtx: AudioContext | null = null;
+
+function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+export function markUserInteracted(): void {
+  userHasInteracted = true;
+  const ctx = getSharedAudioContext();
+  if (ctx && ctx.state === 'suspended') {
+    void ctx.resume().catch(() => {});
+  }
+}
+
+export function unlockAudioPlayback(): void {
+  markUserInteracted();
+}
+
+export function hasUserInteracted(): boolean {
+  return userHasInteracted;
+}
+
+// Client-side LRU cache for successful Gemini TTS responses (PCM chunks or WAV base64)
+interface CachedClientAudio {
+  kind: 'pcm' | 'wav';
+  chunks?: string[];
+  sampleRate?: number;
+  audioBase64?: string;
+  mimeType?: string;
+}
+
+const CLIENT_TTS_CACHE_MAX = 32;
+const clientTtsCache = new Map<string, CachedClientAudio>();
+
+function buildClientCacheKey(
+  agentId: string,
+  voice: string,
+  text: string
+): string {
+  return `${agentId}|${voice}|${text}`;
+}
+
+function getClientCache(key: string): CachedClientAudio | null {
+  const hit = clientTtsCache.get(key);
+  if (!hit) return null;
+  // Refresh LRU position
+  clientTtsCache.delete(key);
+  clientTtsCache.set(key, hit);
+  return hit;
+}
+
+function setClientCache(key: string, entry: CachedClientAudio): void {
+  if (clientTtsCache.has(key)) clientTtsCache.delete(key);
+  clientTtsCache.set(key, entry);
+  while (clientTtsCache.size > CLIENT_TTS_CACHE_MAX) {
+    const oldest = clientTtsCache.keys().next().value;
+    if (!oldest) break;
+    clientTtsCache.delete(oldest);
+  }
+}
+
+function nowTimeStr(): string {
+  try {
+    return new Date().toLocaleTimeString('uz-UZ', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function formatTtsError(
+  status: number | undefined,
+  apiMessage?: string,
+  overrideKind?: 'autoplay' | 'network' | 'empty'
+): TtsErrorInfo {
+  const cleanMsg = apiMessage?.trim() || undefined;
+  const msgLower = (cleanMsg || '').toLowerCase();
+
+  if (overrideKind === 'autoplay' || msgLower.includes('notallowed')) {
+    return {
+      status,
+      code: 'autoplay',
+      title: 'Brauzer audio ijrosini blokladi — sahifaga bir marta bosing',
+      apiMessage: cleanMsg,
+      timestamp: nowTimeStr(),
+    };
+  }
+  if (status === 401 || status === 403 || msgLower.includes('api kalit') || msgLower.includes('api_key_invalid')) {
+    return {
+      status: status || 401,
+      code: 'auth',
+      title:
+        status === 403
+          ? "TTS API kaliti yo'q yoki ruxsat berilmagan (403)"
+          : "TTS API kaliti yo'q yoki noto'g'ri (401)",
+      apiMessage: cleanMsg,
+      timestamp: nowTimeStr(),
+    };
+  }
+  if (status === 429 || msgLower.includes('429') || msgLower.includes('limit') || msgLower.includes('quota')) {
+    return {
+      status: 429,
+      code: 'quota',
+      title: 'TTS limiti tugadi (429)',
+      apiMessage: cleanMsg,
+      timestamp: nowTimeStr(),
+    };
+  }
+  if (status === 503 || msgLower.includes('503') || msgLower.includes('overloaded') || msgLower.includes('unavailable')) {
+    return {
+      status: 503,
+      code: 'busy',
+      title: "TTS serveri band (503) — birozdan keyin qayta urinib ko'ring",
+      apiMessage: cleanMsg,
+      timestamp: nowTimeStr(),
+    };
+  }
+  if (
+    overrideKind === 'network' ||
+    status === 0 ||
+    msgLower.includes('tarmoq xatosi') ||
+    msgLower.includes('failed to fetch')
+  ) {
+    return {
+      status: status ?? 0,
+      code: 'network',
+      title: 'Tarmoq xatosi — internet aloqasini tekshiring',
+      apiMessage: cleanMsg,
+      timestamp: nowTimeStr(),
+    };
+  }
+  if (
+    overrideKind === 'empty' ||
+    msgLower.includes('javob qaytarmadi') ||
+    msgLower.includes('audio yaratilmadi')
+  ) {
+    return {
+      status,
+      code: 'empty',
+      title: 'Audio yaratilmadi — model javob qaytarmadi',
+      apiMessage: cleanMsg,
+      timestamp: nowTimeStr(),
+    };
+  }
+  return {
+    status,
+    code: 'upstream',
+    title: status
+      ? `TTS xatoligi (${status}) — ovoz yaratilmadi`
+      : 'Audio yaratilmadi — TTS xatoligi yuz berdi',
+    apiMessage: cleanMsg,
+    timestamp: nowTimeStr(),
+  };
+}
+
+function isRetryableTtsStatus(status?: number, message?: string): boolean {
+  if (status === 503 || status === 429 || status === 502 || status === 504) return true;
+  const m = (message || '').toLowerCase();
+  return m.includes('503') || m.includes('429') || m.includes('unavailable') || m.includes('quota');
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
   const binary = window.atob(base64);
   const len = binary.length;
   const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
-  const sampleCount = Math.floor(bytes.byteLength / 2);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
-  const samples = new Float32Array(sampleCount);
-  let sumSq = 0;
-  for (let i = 0; i < sampleCount; i++) {
-    const v = view.getInt16(i * 2, true) / 32768;
-    samples[i] = v;
-    sumSq += v * v;
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
   }
-  const rms = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0;
-  return { samples, rms };
+  return bytes;
 }
 
+function decodePcm16ToFloat32(bytes: Uint8Array): Float32Array {
+  const sampleCount = Math.floor(bytes.byteLength / 2);
+  const out = new Float32Array(sampleCount);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    out[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return out;
+}
+
+const RETRY_DELAYS_MS = [1000, 2000, 4000];
+
 /**
- * Ultra-low-latency native Uzbek speech playback:
- * 1) Streams raw 24kHz mono L16 PCM via `/api/agent-chat/tts/live` straight into Web Audio API
- *    so the agent begins speaking within ~0.3–0.6s with accurate lip-sync energy!
- * 2) Falls back cleanly to standard unary `/api/agent-chat/tts` WAV if live PCM streaming fails.
- * 3) Never speaks Uzbek with Russian/Turkish browser voices.
+ * STRICT Gemini TTS (native Uzbek uz-UZ, gemini-3.8-flash-tts) ONLY.
+ *
+ * - Browser speechSynthesis and any non-Uzbek voice fallback are completely forbidden.
+ * - Streams raw PCM from /api/agent-chat/tts/live with automatic retries (1s, 2s, 4s) on 503/429.
+ * - Caches successful audio results in memory for instant repeat playback.
+ * - Reports explicit structured errors (with HTTP status + API message) via onError & console.error.
  */
 export async function speakEmployeeText(options: {
   text: string;
   employee: VirtualEmployee;
   lang: SupportedLang;
-  engine: 'auto' | 'browser';
+  engine?: 'gemini' | 'off';
   onStart?: () => void;
   onEnd?: () => void;
   onAudioLevel?: (level: number) => void;
-  onUnavailable?: (reason: string) => void;
+  onError?: (error: TtsErrorInfo) => void;
   signal?: AbortSignal;
 }): Promise<{ stop: () => void }> {
-  let stopped = false;
   let ended = false;
-  let audioEl: HTMLAudioElement | null = null;
-  let audioCtx: AudioContext | null = null;
-  let levelTimer: number | null = null;
-  let endTimer: number | null = null;
-  let startedPlayback = false;
-  let lastTtsError = '';
+  let started = false;
+  let activeAudio: HTMLAudioElement | null = null;
+  let activeObjectUrl: string | null = null;
+  let pulseTimer: number | null = null;
+  let finishTimer: number | null = null;
+  const activeSources = new Set<AudioBufferSourceNode>();
 
-  const finish = () => {
+  const stopAll = () => {
     if (ended) return;
     ended = true;
-    stopped = true;
-    if (levelTimer) {
-      window.clearInterval(levelTimer);
-      levelTimer = null;
+    if (pulseTimer !== null) {
+      window.clearInterval(pulseTimer);
+      pulseTimer = null;
     }
-    if (endTimer) {
-      window.clearTimeout(endTimer);
-      endTimer = null;
+    if (finishTimer !== null) {
+      window.clearTimeout(finishTimer);
+      finishTimer = null;
     }
-    if (audioEl) {
-      audioEl.pause();
-      audioEl.src = '';
-      audioEl = null;
+    activeSources.forEach((src) => {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+    });
+    activeSources.clear();
+    if (activeAudio) {
+      try {
+        activeAudio.pause();
+        activeAudio.src = '';
+      } catch {
+        // Ignore
+      }
+      activeAudio = null;
     }
-    if (audioCtx) {
-      void audioCtx.close().catch(() => {});
-      audioCtx = null;
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+    if (activeObjectUrl) {
+      try {
+        URL.revokeObjectURL(activeObjectUrl);
+      } catch {
+        // Ignore
+      }
+      activeObjectUrl = null;
     }
     options.onAudioLevel?.(0);
     options.onEnd?.();
   };
 
-  if (options.signal?.aborted) {
-    options.onEnd?.();
-    return { stop: finish };
-  }
-  options.signal?.addEventListener('abort', finish, { once: true });
-
-  const startFallbackPulse = () => {
-    if (levelTimer) return;
-    let phase = 0;
-    levelTimer = window.setInterval(() => {
-      if (stopped) return;
-      phase += 0.42;
-      const lvl = 0.3 + Math.abs(Math.sin(phase) * 0.48 + Math.cos(phase * 1.9) * 0.2);
-      options.onAudioLevel?.(Math.min(1, lvl));
-    }, 60);
+  const reportError = (errInfo: TtsErrorInfo) => {
+    console.error('[Gemini TTS Error]', errInfo);
+    options.onError?.(errInfo);
   };
 
-  // 1) Try ultra-fast live PCM streaming first for Uzbek
-  if (options.engine === 'auto' && options.lang === 'uz') {
-    const AudioCtxCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (
+    typeof window === 'undefined' ||
+    options.engine === 'off' ||
+    options.signal?.aborted
+  ) {
+    options.onAudioLevel?.(0);
+    options.onEnd?.();
+    return { stop: stopAll };
+  }
 
-    if (AudioCtxCtor) {
-      try {
-        const ctx = new AudioCtxCtor({ sampleRate: 24000 });
-        audioCtx = ctx;
+  const cleanText = options.text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[*_#`~>]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleanText) {
+    options.onAudioLevel?.(0);
+    options.onEnd?.();
+    return { stop: stopAll };
+  }
+
+  options.signal?.addEventListener('abort', stopAll, { once: true });
+
+  const startSpeakingUi = () => {
+    if (started || ended) return;
+    started = true;
+    options.onStart?.();
+    let phase = 0;
+    pulseTimer = window.setInterval(() => {
+      if (ended) return;
+      phase += 0.45;
+      const lvl = 0.25 + Math.abs(Math.sin(phase) * 0.5 + Math.cos(phase * 1.6) * 0.22);
+      options.onAudioLevel?.(Math.min(1, lvl));
+    }, 90);
+  };
+
+  const voice = resolveGeminiVoice(options.employee);
+  const cacheKey = buildClientCacheKey(options.employee.personaId, voice, cleanText);
+  const ctx = getSharedAudioContext();
+
+  const playPcmChunksOnCtx = (
+    audioCtx: AudioContext,
+    chunks: string[],
+    sampleRate = 24000
+  ): { scheduled: boolean; endTime: number } => {
+    let nextStartTime = audioCtx.currentTime + 0.03;
+    let scheduled = false;
+    for (const chunk of chunks) {
+      const bytes = base64ToUint8Array(chunk);
+      const samples = decodePcm16ToFloat32(bytes);
+      if (samples.length === 0) continue;
+      const buf = audioCtx.createBuffer(1, samples.length, sampleRate);
+      buf.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      const startAt = Math.max(audioCtx.currentTime + 0.015, nextStartTime);
+      nextStartTime = startAt + buf.duration;
+      activeSources.add(src);
+      src.onended = () => activeSources.delete(src);
+      src.start(startAt);
+      scheduled = true;
+    }
+    return { scheduled, endTime: nextStartTime };
+  };
+
+  const playWavBase64 = async (audioBase64: string, mimeType = 'audio/wav') => {
+    const bytes = base64ToUint8Array(audioBase64);
+    const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mimeType });
+    activeObjectUrl = URL.createObjectURL(blob);
+    const audio = new Audio(activeObjectUrl);
+    activeAudio = audio;
+    audio.onplay = () => startSpeakingUi();
+    audio.onended = () => stopAll();
+    audio.onerror = () => {
+      reportError(formatTtsError(undefined, 'Audio formatini ijro etib bo‘lmadi.', 'empty'));
+      stopAll();
+    };
+    await audio.play();
+    finishTimer = window.setTimeout(
+      stopAll,
+      Math.min(60_000, Math.max(5_000, cleanText.length * 160))
+    );
+  };
+
+  // Ensure AudioContext can play (detect autoplay block cleanly)
+  if (ctx && ctx.state === 'suspended') {
+    try {
+      await ctx.resume();
+    } catch {
+      // Check state below
+    }
+  }
+
+  // 1) Serve from client-side cache immediately when available
+  const cached = getClientCache(cacheKey);
+  if (cached) {
+    try {
+      if (cached.kind === 'pcm' && cached.chunks?.length && ctx) {
         if (ctx.state === 'suspended') {
-          await ctx.resume().catch(() => {});
+          reportError(formatTtsError(undefined, 'AudioContext suspended', 'autoplay'));
+          stopAll();
+          return { stop: stopAll };
         }
-        let nextStartTime = ctx.currentTime + 0.04;
-        const levelQueue: Array<{ startAt: number; endAt: number; level: number }> = [];
+        const { scheduled, endTime } = playPcmChunksOnCtx(
+          ctx,
+          cached.chunks,
+          cached.sampleRate || 24000
+        );
+        if (scheduled) {
+          startSpeakingUi();
+          const remainingMs = Math.max(150, (endTime - ctx.currentTime) * 1000 + 180);
+          finishTimer = window.setTimeout(stopAll, Math.min(60_000, remainingMs));
+          return { stop: stopAll };
+        }
+      } else if (cached.kind === 'wav' && cached.audioBase64) {
+        await playWavBase64(cached.audioBase64, cached.mimeType);
+        return { stop: stopAll };
+      }
+    } catch (err) {
+      const name = (err as { name?: string })?.name;
+      if (name === 'NotAllowedError') {
+        reportError(formatTtsError(undefined, (err as Error)?.message, 'autoplay'));
+        stopAll();
+        return { stop: stopAll };
+      }
+    }
+  }
 
-        levelTimer = window.setInterval(() => {
-          if (stopped || !audioCtx) return;
-          const now = audioCtx.currentTime;
-          const active = levelQueue.find((seg) => now >= seg.startAt && now <= seg.endAt);
-          if (active) {
-            const wave = 0.72 + Math.sin(now * 26) * 0.28;
-            options.onAudioLevel?.(Math.min(1, active.level * wave));
-          }
-        }, 45);
+  // 2) Streaming Gemini TTS (gemini-3.8-flash-tts, uz-UZ) with 1s / 2s / 4s retry on 503/429
+  let lastStatus: number | undefined;
+  let lastApiMsg: string | undefined;
 
-        const streamRes = await streamAgentSpeechPcm(
-          {
-            text: options.text,
-            agentId: options.employee.personaId,
-            voice: options.employee.voiceName,
-          },
-          {
-            onPcmChunk: (base64Pcm, sampleRate) => {
-              if (stopped || !audioCtx) return;
-              const { samples, rms } = decodePcm16Base64(base64Pcm);
+  if (ctx) {
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+      if (ended || options.signal?.aborted) {
+        stopAll();
+        return { stop: stopAll };
+      }
+
+      if (attempt > 0) {
+        try {
+          await sleepAbortable(RETRY_DELAYS_MS[attempt - 1], options.signal);
+        } catch {
+          stopAll();
+          return { stop: stopAll };
+        }
+      }
+
+      let nextStartTime = ctx.currentTime + 0.04;
+      let scheduledAny = false;
+      const recordedChunks: string[] = [];
+      let recordedSampleRate = 24000;
+
+      const streamRes = await streamAgentSpeechPcm(
+        {
+          text: cleanText,
+          agentId: options.employee.personaId,
+          voice,
+        },
+        {
+          onPcmChunk: (base64Pcm, sampleRate) => {
+            if (ended || options.signal?.aborted) return;
+            try {
+              const bytes = base64ToUint8Array(base64Pcm);
+              const samples = decodePcm16ToFloat32(bytes);
               if (samples.length === 0) return;
 
-              if (!startedPlayback) {
-                startedPlayback = true;
-                options.onStart?.();
-              }
-              const buf = audioCtx.createBuffer(1, samples.length, sampleRate || 24000);
-              buf.getChannelData(0).set(samples);
-              const src = audioCtx.createBufferSource();
-              src.buffer = buf;
-              src.connect(audioCtx.destination);
-              const startAt = Math.max(audioCtx.currentTime + 0.02, nextStartTime);
+              recordedSampleRate = sampleRate || 24000;
+              recordedChunks.push(base64Pcm);
+
+              const audioBuffer = ctx.createBuffer(1, samples.length, recordedSampleRate);
+              audioBuffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
+
+              const src = ctx.createBufferSource();
+              src.buffer = audioBuffer;
+              src.connect(ctx.destination);
+
+              const startAt = Math.max(ctx.currentTime + 0.015, nextStartTime);
+              nextStartTime = startAt + audioBuffer.duration;
+              activeSources.add(src);
+              src.onended = () => {
+                activeSources.delete(src);
+              };
               src.start(startAt);
-              const endAt = startAt + buf.duration;
-              nextStartTime = endAt;
-              levelQueue.push({ startAt, endAt, level: Math.min(1, rms * 3.8 + 0.18) });
-            },
-            onError: (msg) => {
-              lastTtsError = msg;
-            },
+              scheduledAny = true;
+
+              if (ctx.state === 'suspended') {
+                void ctx.resume().catch(() => {});
+              }
+              startSpeakingUi();
+            } catch (chunkErr) {
+              console.error('[Gemini TTS Chunk Decode Error]', chunkErr);
+            }
           },
-          options.signal
-        );
+        },
+        options.signal
+      );
 
-        if (!stopped && streamRes.ok && streamRes.chunksReceived > 0) {
-          const remainingMs = Math.max(120, (nextStartTime - ctx.currentTime) * 1000 + 80);
-          endTimer = window.setTimeout(finish, remainingMs);
-          return { stop: finish };
-        }
-        // Clean up stream context before trying unary fallback
-        if (levelTimer) {
-          window.clearInterval(levelTimer);
-          levelTimer = null;
-        }
-        if (audioCtx) {
-          void audioCtx.close().catch(() => {});
-          audioCtx = null;
-        }
-      } catch {
-        if (audioCtx) {
-          void audioCtx.close().catch(() => {});
-          audioCtx = null;
-        }
+      if (ended || options.signal?.aborted) {
+        stopAll();
+        return { stop: stopAll };
       }
-    }
 
-    // 2) Fallback: Unary Gemini Neural Uzbek TTS (returns full cached/generated WAV)
-    if (!stopped) {
-      try {
-        const res = await synthesizeAgentSpeech(
-          {
-            text: options.text,
-            agentId: options.employee.personaId,
-            voice: options.employee.voiceName,
-          },
-          options.signal
-        );
-        if (!stopped && res.ok && res.data?.audioBase64) {
-          const mime = res.data.mimeType || 'audio/wav';
-          audioEl = new Audio(`data:${mime};base64,${res.data.audioBase64}`);
-          audioEl.onplay = () => {
-            options.onStart?.();
-            startFallbackPulse();
-          };
-          audioEl.onended = () => finish();
-          audioEl.onerror = () => {
-            if (!stopped) fallbackBrowserSpeech();
-          };
-          await audioEl.play();
-          return { stop: finish };
+      if (scheduledAny && streamRes.chunksReceived > 0) {
+        setClientCache(cacheKey, {
+          kind: 'pcm',
+          chunks: recordedChunks,
+          sampleRate: recordedSampleRate,
+        });
+        if (ctx.state === 'suspended') {
+          reportError(formatTtsError(undefined, 'Brauzer audio konteksti bloklangan.', 'autoplay'));
+          stopAll();
+          return { stop: stopAll };
         }
-        if (!res.ok && res.message) {
-          lastTtsError = res.message;
-        }
-      } catch {
-        lastTtsError = 'Neural Uzbek TTS serveriga ulanib bo‘lmadi.';
+        const remainingMs = Math.max(150, (nextStartTime - ctx.currentTime) * 1000 + 180);
+        finishTimer = window.setTimeout(stopAll, Math.min(60_000, remainingMs));
+        return { stop: stopAll };
+      }
+
+      lastStatus = streamRes.status;
+      lastApiMsg = streamRes.message;
+
+      // Stop retrying immediately on non-retryable errors (401/403/400/cancel)
+      if (lastStatus === 499) {
+        stopAll();
+        return { stop: stopAll };
+      }
+      if (!isRetryableTtsStatus(lastStatus, lastApiMsg)) {
+        break;
       }
     }
   }
 
-  const fallbackBrowserSpeech = () => {
-    if (stopped || typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      options.onUnavailable?.(lastTtsError || 'Ovoz tizimi mavjud emas.');
-      finish();
-      return;
+  // 3) One unary Gemini TTS call (still strictly gemini-3.8-flash-tts, uz-UZ — NO browser fallback)
+  try {
+    const res = await synthesizeAgentSpeech(
+      {
+        text: cleanText,
+        agentId: options.employee.personaId,
+        voice,
+      },
+      options.signal
+    );
+
+    if (ended || options.signal?.aborted) {
+      stopAll();
+      return { stop: stopAll };
     }
-    try {
-      const voices = window.speechSynthesis.getVoices();
-      const targetPrefix = options.lang.toLowerCase();
-      const match =
-        options.lang === 'uz'
-          ? voices.find((v) => v.lang.toLowerCase().startsWith('uz'))
-          : voices.find((v) => v.lang.toLowerCase().startsWith(targetPrefix));
 
-      if (!match) {
-        options.onUnavailable?.(
-          lastTtsError ||
-            'Sof o‘zbekcha aksent uchun Gemini Neural TTS faol bo‘lishi kerak. Ruscha yoki turkcha brauzer ovozi o‘chirildi.'
-        );
-        finish();
-        return;
-      }
-
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(options.text);
-      utter.lang = LANG_BCP47[options.lang];
-      utter.voice = match;
-      utter.pitch = options.employee.voicePitch;
-      utter.rate = options.employee.voiceRate;
-
-      utter.onstart = () => {
-        options.onStart?.();
-        startFallbackPulse();
-      };
-      utter.onend = () => finish();
-      utter.onerror = () => finish();
-      window.speechSynthesis.speak(utter);
-
-      endTimer = window.setTimeout(() => {
-        if (!stopped && !window.speechSynthesis.speaking) {
-          finish();
-        }
-      }, Math.max(2500, options.text.length * 95));
-    } catch {
-      finish();
+    if (!res.ok || !res.data?.audioBase64) {
+      const finalStatus = res.status ?? lastStatus;
+      const finalMsg = res.message || lastApiMsg;
+      const kind =
+        finalStatus === 0 ? 'network' : !res.data?.audioBase64 && res.ok ? 'empty' : undefined;
+      reportError(formatTtsError(finalStatus, finalMsg, kind));
+      stopAll();
+      return { stop: stopAll };
     }
-  };
 
-  if (!stopped) {
-    fallbackBrowserSpeech();
+    setClientCache(cacheKey, {
+      kind: 'wav',
+      audioBase64: res.data.audioBase64,
+      mimeType: res.data.mimeType || 'audio/wav',
+    });
+    await playWavBase64(res.data.audioBase64, res.data.mimeType || 'audio/wav');
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
+      stopAll();
+      return { stop: stopAll };
+    }
+    const name = (err as { name?: string })?.name;
+    if (name === 'NotAllowedError') {
+      reportError(formatTtsError(undefined, (err as Error)?.message, 'autoplay'));
+    } else {
+      reportError(
+        formatTtsError(lastStatus ?? 0, (err as Error)?.message || lastApiMsg, lastStatus === 0 ? 'network' : undefined)
+      );
+    }
+    stopAll();
   }
 
-  return { stop: finish };
-}
-
-export interface SpeechRecHandle {
-  stop: () => void;
-  supported: boolean;
-}
-
-type BrowserSpeechRecognition = {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onresult: ((e: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
-  onerror: ((e: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
-
-/** Start real browser microphone SpeechRecognition with Uzbek Latin/Cyrillic support & silent auto-restart */
-export function startSpeechListener(options: {
-  lang: SupportedLang;
-  continuous?: boolean;
-  onInterim?: (text: string) => void;
-  onFinal?: (text: string) => void;
-  onError?: (reason: string) => void;
-  onEnd?: () => void;
-}): SpeechRecHandle {
-  const win = window as unknown as {
-    SpeechRecognition?: new () => BrowserSpeechRecognition;
-    webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
-  };
-  const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
-  if (!Ctor) {
-    return { supported: false, stop: () => {} };
-  }
-
-  let manuallyStopped = false;
-  let restartTimer: number | null = null;
-  let rec: BrowserSpeechRecognition | null = null;
-
-  const spawn = (): boolean => {
-    try {
-      rec = new Ctor();
-      rec.lang = LANG_BCP47[options.lang];
-      rec.continuous = Boolean(options.continuous);
-      rec.interimResults = true;
-      rec.maxAlternatives = 2;
-
-      rec.onresult = (event) => {
-        let interim = '';
-        let finalChunk = '';
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const res = event.results[i];
-          const text = res[0]?.transcript || '';
-          if (res.isFinal) {
-            finalChunk += `${text} `;
-          } else {
-            interim += text;
-          }
-        }
-        if (interim.trim()) options.onInterim?.(interim.trim());
-        if (finalChunk.trim()) options.onFinal?.(finalChunk.trim());
-      };
-
-      rec.onerror = (event) => {
-        const code = event?.error || 'unknown';
-        if (code === 'not-allowed' || code === 'service-not-allowed') {
-          manuallyStopped = true;
-          options.onError?.('Mikrofonga ruxsat berilmadi.');
-        } else if (code !== 'no-speech' && code !== 'aborted') {
-          manuallyStopped = true;
-          options.onError?.(`Ovoz aniqlash xatoligi: ${code}`);
-        }
-      };
-
-      rec.onend = () => {
-        if (!manuallyStopped && options.continuous) {
-          restartTimer = window.setTimeout(() => {
-            if (!manuallyStopped) spawn();
-          }, 180);
-          return;
-        }
-        options.onEnd?.();
-      };
-
-      rec.start();
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  if (!spawn()) {
-    return { supported: false, stop: () => {} };
-  }
-
-  return {
-    supported: true,
-    stop: () => {
-      manuallyStopped = true;
-      if (restartTimer) {
-        window.clearTimeout(restartTimer);
-        restartTimer = null;
-      }
-      try {
-        rec?.stop();
-      } catch {
-        // ignore stop errors
-      }
-    },
-  };
+  return { stop: stopAll };
 }

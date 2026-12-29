@@ -149,7 +149,7 @@ export function memEnsureSettings(userId: number): MemAgentSettings {
     row = {
       id: store.nextSettingsId++,
       userId,
-      aiProviderMode: 'auto',
+      aiProviderMode: 'gemini_pool',
       omniRouteUrl: omni.url,
       omniRouteModel: omni.model,
       omniRouteApiKeyEnc: '',

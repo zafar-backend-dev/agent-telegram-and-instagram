@@ -11,8 +11,6 @@ import {
   KeyRound,
   Loader2,
   Maximize2,
-  Mic,
-  MicOff,
   Minimize2,
   Paperclip,
   RotateCcw,
@@ -47,17 +45,6 @@ export interface ComposerAttachment {
   size: number;
   textContent?: string;
   previewUrl?: string;
-}
-
-interface SpeechRecognitionLike {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
-  onerror: (() => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
 }
 
 interface HologramChatPanelProps {
@@ -153,13 +140,11 @@ export const HologramChatPanel: React.FC<HologramChatPanelProps> = ({
   const [clearing, setClearing] = useState(false);
   const [showCollabMenu, setShowCollabMenu] = useState(false);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
-  const [listening, setListening] = useState(false);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const collabMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -193,11 +178,6 @@ export const HologramChatPanel: React.FC<HologramChatPanelProps> = ({
 
   useEffect(() => {
     return () => {
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // ignore stop errors
-      }
       attachments.forEach((a) => {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
       });
@@ -258,61 +238,6 @@ export const HologramChatPanel: React.FC<HologramChatPanelProps> = ({
       if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
       return prev.filter((a) => a.id !== id);
     });
-  };
-
-  const handleToggleMic = () => {
-    const win = window as unknown as {
-      SpeechRecognition?: new () => SpeechRecognitionLike;
-      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
-    };
-    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-
-    if (!SpeechRec) {
-      onNotify('info', 'Brauzeringiz ovozli kiritishni qo‘llab-quvvatlamaydi (Chrome/Edge tavsiya etiladi).');
-      return;
-    }
-
-    if (listening) {
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // ignore
-      }
-      setListening(false);
-      onListeningChange(false);
-      return;
-    }
-
-    try {
-      const rec = new SpeechRec();
-      rec.lang = 'uz-UZ';
-      rec.interimResults = false;
-      rec.continuous = false;
-      rec.onresult = (event) => {
-        const lastIdx = event.results.length - 1;
-        const transcript = event.results[lastIdx]?.[0]?.transcript || '';
-        if (transcript.trim()) {
-          onDraftChange(draft ? `${draft} ${transcript.trim()}` : transcript.trim());
-        }
-      };
-      rec.onerror = () => {
-        setListening(false);
-        onListeningChange(false);
-        onNotify('error', 'Mikrofon orqali ovoz olinmadi. Ruxsatni tekshiring.');
-      };
-      rec.onend = () => {
-        setListening(false);
-        onListeningChange(false);
-      };
-      recognitionRef.current = rec;
-      setListening(true);
-      onListeningChange(true);
-      rec.start();
-    } catch {
-      setListening(false);
-      onListeningChange(false);
-      onNotify('error', 'Mikrofonni ishga tushirib bo‘lmadi.');
-    }
   };
 
   const triggerSend = () => {
@@ -978,27 +903,9 @@ export const HologramChatPanel: React.FC<HologramChatPanelProps> = ({
               }
             }}
             disabled={sending}
-            placeholder={
-              listening
-                ? 'Tinglanmoqda... gapiring'
-                : `${agent.codeName} ga xabar yozing...`
-            }
+            placeholder={`${agent.codeName} ga xabar yozing...`}
             className="max-h-28 min-h-[36px] flex-1 resize-none bg-transparent px-2 py-2 text-[13.5px] text-white placeholder:text-slate-400 focus:outline-none disabled:opacity-60"
           />
-
-          <button
-            type="button"
-            onClick={handleToggleMic}
-            title={listening ? 'Tinglashni to‘xtatish' : 'Ovozli xabar (mikrofon)'}
-            aria-label="Ovozli xabar"
-            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors ${
-              listening
-                ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/60'
-                : 'text-slate-300 hover:bg-white/[0.08] hover:text-sky-200'
-            }`}
-          >
-            {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-          </button>
 
           <button
             type="button"

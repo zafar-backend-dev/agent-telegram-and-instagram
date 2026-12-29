@@ -63,6 +63,71 @@ interface CachedModelTemplate {
 const modelTemplateCache = new Map<string, CachedModelTemplate>();
 const modelInflightCache = new Map<string, Promise<CachedModelTemplate>>();
 
+// Persistent IndexedDB store: survives full page reloads so the 4 models are fetched once!
+const IDB_NAME = 'agent_vo_models_db_v1';
+const IDB_STORE = 'models';
+
+function openModelsDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function readModelFromIdb(key: string): Promise<ArrayBuffer | null> {
+  try {
+    const db = await openModelsDb();
+    if (!db) return null;
+    return await new Promise<ArrayBuffer | null>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const getReq = tx.objectStore(IDB_STORE).get(key);
+        getReq.onsuccess = () => {
+          const val = getReq.result;
+          resolve(val instanceof ArrayBuffer && val.byteLength > 0 ? val : null);
+        };
+        getReq.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function writeModelToIdb(key: string, buffer: ArrayBuffer): Promise<void> {
+  try {
+    const db = await openModelsDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(buffer, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } catch {
+    // Silently ignore IndexedDB quota/privacy errors
+  }
+}
+
 /** Always map known agent model URLs (legacy /models/ or GitHub links) to fast local /agents/ files. */
 export function normalizeAgentModelUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -192,24 +257,24 @@ function refineAgentMaterials(root: THREE.Object3D): void {
       const name = (mat.name || '').toLowerCase();
 
       if ('envMapIntensity' in mat) {
-        mat.envMapIntensity = 0.85;
+        mat.envMapIntensity = 0.45;
       }
 
-      // Natural matte human skin (eliminates waxy/plastic look!)
+      // Natural matte human skin (eliminates waxy/plastic look & reduces shader cost)
       if (/(skin|face|body|head|neck|hand)/.test(name) && !/detail/.test(name)) {
-        if ('roughness' in mat) mat.roughness = Math.max(mat.roughness ?? 0.65, 0.68);
+        if ('roughness' in mat) mat.roughness = Math.max(mat.roughness ?? 0.68, 0.72);
         if ('metalness' in mat) mat.metalness = 0.0;
-        if ('envMapIntensity' in mat) mat.envMapIntensity = 0.55;
+        if ('envMapIntensity' in mat) mat.envMapIntensity = 0.35;
       } else if (/skin\s*detail/.test(name)) {
         mat.transparent = true;
         mat.depthWrite = false;
         mat.polygonOffset = true;
         mat.polygonOffsetFactor = -1;
-        if ('roughness' in mat) mat.roughness = 0.78;
+        if ('roughness' in mat) mat.roughness = 0.8;
       } else if (/(eye(?!brow|lash)|cornea)/.test(name)) {
-        if ('roughness' in mat) mat.roughness = 0.08;
+        if ('roughness' in mat) mat.roughness = 0.14;
         if ('metalness' in mat) mat.metalness = 0.05;
-        if ('envMapIntensity' in mat) mat.envMapIntensity = 1.6;
+        if ('envMapIntensity' in mat) mat.envMapIntensity = 0.8;
       } else if (/(eyelash|eyebrow|hair)/.test(name)) {
         mat.side = THREE.DoubleSide;
         if (mat.map) {
@@ -217,31 +282,31 @@ function refineAgentMaterials(root: THREE.Object3D): void {
           mat.alphaTest = /hair/.test(name) ? 0.25 : 0.15;
           mat.depthWrite = /hair/.test(name);
         }
-        if ('roughness' in mat) mat.roughness = Math.max(mat.roughness ?? 0.62, 0.62);
-        if ('metalness' in mat) mat.metalness = 0.04;
-      } else if (/(suit|trouser|blouse|jacket|shirt|cloth|fabric|tie|sweater|coat)/.test(name)) {
-        if ('roughness' in mat) mat.roughness = Math.max(mat.roughness ?? 0.72, 0.74);
+        if ('roughness' in mat) mat.roughness = Math.max(mat.roughness ?? 0.65, 0.68);
         if ('metalness' in mat) mat.metalness = 0.02;
-        if ('envMapIntensity' in mat) mat.envMapIntensity = 0.6;
+      } else if (/(suit|trouser|blouse|jacket|shirt|cloth|fabric|tie|sweater|coat)/.test(name)) {
+        if ('roughness' in mat) mat.roughness = Math.max(mat.roughness ?? 0.74, 0.78);
+        if ('metalness' in mat) mat.metalness = 0.0;
+        if ('envMapIntensity' in mat) mat.envMapIntensity = 0.35;
       } else if (/(shoe|boot|leather)/.test(name)) {
-        if ('roughness' in mat) mat.roughness = 0.34;
-        if ('metalness' in mat) mat.metalness = 0.12;
+        if ('roughness' in mat) mat.roughness = 0.42;
+        if ('metalness' in mat) mat.metalness = 0.08;
       } else if (/(crease|detail)/.test(name)) {
         mat.transparent = true;
         mat.depthWrite = false;
       } else if (/(teeth|tongue|mouth)/.test(name)) {
-        if ('roughness' in mat) mat.roughness = 0.35;
+        if ('roughness' in mat) mat.roughness = 0.4;
       }
 
-      // Ensure proper sRGB color space on base color maps
+      // Ensure proper sRGB color space with lightweight anisotropy
       if (mat.map) {
         mat.map.colorSpace = THREE.SRGBColorSpace;
-        mat.map.anisotropy = 4;
+        mat.map.anisotropy = 1;
       }
       // Avoid FBX specular/shininess blowing out into white plastic
       if ('isMeshPhongMaterial' in m && (m as THREE.MeshPhongMaterial).isMeshPhongMaterial) {
         const phong = m as THREE.MeshPhongMaterial;
-        phong.shininess = Math.min(phong.shininess ?? 20, 18);
+        phong.shininess = Math.min(phong.shininess ?? 16, 14);
       }
 
       mat.needsUpdate = true;
@@ -358,50 +423,53 @@ function fetchModelTemplate(url: string, targetHeight = 1.75): Promise<CachedMod
   if (inflight) return inflight;
 
   const isFbx = /\.fbx(\?|#|$)/i.test(cleanUrl);
-  const promise = new Promise<CachedModelTemplate>((resolve, reject) => {
-    if (isFbx) {
-      getFbxLoader().load(
-        cleanUrl,
-        (fbx) => {
-          try {
-            const tpl = buildCachedTemplate(fbx, fbx.animations || [], targetHeight);
-            modelTemplateCache.set(key, tpl);
-            resolve(tpl);
-          } catch (err) {
-            reject(err);
-          } finally {
-            modelInflightCache.delete(key);
-          }
-        },
-        undefined,
-        (err) => {
-          modelInflightCache.delete(key);
-          reject(err);
-        }
-      );
-      return;
-    }
+  const resourcePath = cleanUrl.slice(0, cleanUrl.lastIndexOf('/') + 1);
 
-    getGltfLoader().load(
-      cleanUrl,
-      (gltf) => {
-        try {
-          const tpl = buildCachedTemplate(gltf.scene, gltf.animations || [], targetHeight);
-          modelTemplateCache.set(key, tpl);
-          resolve(tpl);
-        } catch (err) {
-          reject(err);
-        } finally {
-          modelInflightCache.delete(key);
+  const parseArrayBuffer = (buffer: ArrayBuffer): Promise<CachedModelTemplate> =>
+    new Promise<CachedModelTemplate>((resolve, reject) => {
+      try {
+        if (isFbx) {
+          const fbx = getFbxLoader().parse(buffer, resourcePath);
+          resolve(buildCachedTemplate(fbx, fbx.animations || [], targetHeight));
+          return;
         }
-      },
-      undefined,
-      (err) => {
-        modelInflightCache.delete(key);
+        getGltfLoader().parse(
+          buffer,
+          resourcePath,
+          (gltf) => {
+            try {
+              resolve(buildCachedTemplate(gltf.scene, gltf.animations || [], targetHeight));
+            } catch (err) {
+              reject(err);
+            }
+          },
+          (err) => reject(err)
+        );
+      } catch (err) {
         reject(err);
       }
-    );
-  });
+    });
+
+  const promise = (async () => {
+    try {
+      // 1) Try persistent IndexedDB binary cache first (survives page reloads!)
+      let buffer = await readModelFromIdb(cleanUrl);
+      if (!buffer) {
+        const resp = await fetch(cleanUrl, { cache: 'force-cache' });
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch model ${cleanUrl}: ${resp.status}`);
+        }
+        buffer = await resp.arrayBuffer();
+        // Save a copy asynchronously without blocking rendering
+        void writeModelToIdb(cleanUrl, buffer.slice(0));
+      }
+      const tpl = await parseArrayBuffer(buffer);
+      modelTemplateCache.set(key, tpl);
+      return tpl;
+    } finally {
+      modelInflightCache.delete(key);
+    }
+  })();
 
   modelInflightCache.set(key, promise);
   return promise;

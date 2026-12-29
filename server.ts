@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './src/server/app.ts';
 import { autostartConnectedUserbots } from './src/server/telegramAgent.ts';
+import { autostartConnectedTelegramBots } from './src/server/telegramBotWorker.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,6 +50,7 @@ async function startServer() {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
     setTimeout(() => {
       void autostartConnectedUserbots();
+      void autostartConnectedTelegramBots();
     }, 1500);
   });
 }

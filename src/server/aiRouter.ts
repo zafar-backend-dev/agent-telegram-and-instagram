@@ -7,6 +7,7 @@ import {
   markGeminiKeyFailure,
   markGeminiKeySuccess,
 } from '../db/agentSecrets.ts';
+import { readGlobalAiSettings } from '../db/globalSettings.ts';
 import {
   normalizeOmniRouteEndpoint,
   normalizeOmniRouteModel,
@@ -267,13 +268,219 @@ export async function generateAiReplyWithFailover(options: {
   );
   const geminiModel = (options.overrideGeminiModel || secrets.geminiModel || 'gemini-helium').trim();
 
-  // 1. Try OmniRoute for text-only requests if mode is 'omniroute' or 'auto'
-  // (Multimodal voice/GIF/sticker/image requests and forceProvider='gemini_pool' use Gemini pool directly.)
+  const isHttpsOmni = /^https:\/\//i.test(omniUrl);
+  const isAllowedLocalOmni =
+    Boolean(options.allowLocal) &&
+    /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(omniUrl);
+  const canCallOmniRoute = Boolean(omniUrl) && (isHttpsOmni || isAllowedLocalOmni);
+
+  // 1. Strict 'omniroute' mode tries OmniRoute directly (no Gemini fallback)
+  if (options.forceProvider !== 'gemini_pool' && !hasMedia && mode === 'omniroute') {
+    if (!omniUrl) {
+      return {
+        ok: false,
+        message: 'AI xizmati hozircha to‘liq sozlanmagan. Administrator bilan bog‘laning.',
+        skippedAttempts,
+      };
+    }
+    const omniRes = await callOmniRoute({
+      url: omniUrl,
+      apiKey: secrets.omniRouteApiKey,
+      model: omniModel,
+      systemPrompt: options.systemPrompt,
+      history: options.history,
+      userMessage: options.userMessage,
+      maxTokens: options.maxTokens,
+      allowLocal: options.allowLocal,
+    });
+    if (omniRes.ok) {
+      return {
+        ok: true,
+        text: omniRes.text,
+        provider: 'omniroute',
+        model: omniModel,
+        latencyMs: omniRes.latencyMs,
+        skippedAttempts,
+      };
+    }
+    skippedAttempts.push({
+      provider: 'omniroute',
+      label: omniModel,
+      reason: omniRes.message,
+    });
+    await appendAgentLog(
+      options.userId,
+      'WARNING',
+      'ai',
+      `OmniRoute javob bermadi (${omniRes.message})`
+    ).catch(() => {});
+    return {
+      ok: false,
+      message: `OmniRoute xatoligi: ${omniRes.message}`,
+      skippedAttempts,
+    };
+  }
+
+  if (hasMedia && mode === 'omniroute') {
+    await appendAgentLog(
+      options.userId,
+      'INFO',
+      'ai',
+      'Media (ovoz/GIF/stiker/rasm) uchun Gemini multimodal ishlatilmoqda.'
+    ).catch(() => {});
+  }
+
+  // 2. Try global ai_settings Gemini keys first (read-only), then legacy per-user pool as fallback
+  const globalAi = await readGlobalAiSettings();
+  const globalEnabled = globalAi.geminiApiKeys
+    .filter((k) => k.enabled && k.status !== 'invalid')
+    .map((k, idx) => ({
+      id: 0,
+      label: k.label || `Global #${idx + 1}`,
+      apiKey: k.apiKey,
+      keyMask: k.keyMask,
+      enabled: true,
+      status: k.status,
+      cooldownUntil: null as Date | null,
+      lastError: '',
+      successCount: 0,
+      errorCount: 0,
+      sortOrder: k.sortOrder,
+    }));
+
+  const keys = globalEnabled.length > 0 ? globalEnabled : await listGeminiKeysDecrypted(options.userId);
+  const now = Date.now();
+  const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
+
+  // Prefer keys not currently in cooldown; if all are in cooldown, try the one expiring soonest last-resort.
+  const readyKeys = enabledKeys.filter(
+    (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
+  );
+  const coolingKeys = enabledKeys
+    .filter((k) => k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil.getTime() > now)
+    .sort((a, b) => (a.cooldownUntil?.getTime() ?? 0) - (b.cooldownUntil?.getTime() ?? 0));
+
+  const candidates = [...readyKeys, ...coolingKeys];
+
+  let geminiFailureMsg =
+    'AI xizmati vaqtincha sozlanmagan. Administrator bilan bog‘laning.';
+
+  // If no DB keys, fall back to server process.env.GEMINI_API_KEY only if present
+  if (candidates.length === 0) {
+    const envKey = getServerConfig().keys.geminiApiKey;
+    if (envKey) {
+      const envRes = await callSingleGeminiKey({
+        apiKey: envKey,
+        model: geminiModel,
+        systemPrompt: options.systemPrompt,
+        history: options.history,
+        userMessage: options.userMessage,
+        mediaParts: options.mediaParts,
+      });
+      if (envRes.ok) {
+        return {
+          ok: true,
+          text: envRes.text,
+          provider: 'gemini_pool',
+          model: geminiModel,
+          keyLabel: 'Server GEMINI_API_KEY',
+          latencyMs: envRes.latencyMs,
+          skippedAttempts,
+        };
+      }
+      skippedAttempts.push({
+        provider: 'gemini_pool',
+        label: 'Server GEMINI_API_KEY',
+        reason: envRes.message,
+      });
+      geminiFailureMsg = `Gemini xatoligi: ${envRes.message}`;
+    }
+  } else {
+    // Deterministic round-robin cursor per user so Gemini keys alternate evenly across calls
+    const cursorMap = getGeminiKeyCursorMap();
+    let orderedCandidates: typeof candidates;
+    if (readyKeys.length > 1) {
+      const startOffset = (cursorMap.get(options.userId) ?? 0) % readyKeys.length;
+      orderedCandidates = [
+        ...readyKeys.slice(startOffset),
+        ...readyKeys.slice(0, startOffset),
+        ...coolingKeys,
+      ];
+    } else {
+      orderedCandidates = candidates;
+    }
+
+    for (const keyItem of orderedCandidates) {
+      const res = await callSingleGeminiKey({
+        apiKey: keyItem.apiKey,
+        model: geminiModel,
+        systemPrompt: options.systemPrompt,
+        history: options.history,
+        userMessage: options.userMessage,
+        mediaParts: options.mediaParts,
+      });
+
+      if (res.ok) {
+        if (readyKeys.length > 1) {
+          const succeededIdx = readyKeys.findIndex((k) => k.id === keyItem.id);
+          if (succeededIdx >= 0) {
+            cursorMap.set(options.userId, (succeededIdx + 1) % readyKeys.length);
+          }
+        }
+        if (keyItem.id > 0) await markGeminiKeySuccess(keyItem.id).catch(() => {});
+        return {
+          ok: true,
+          text: res.text,
+          provider: 'gemini_pool',
+          model: geminiModel,
+          keyLabel: `${keyItem.label}`,
+          latencyMs: res.latencyMs,
+          skippedAttempts,
+        };
+      }
+
+      const quotaHit = isQuotaError(res.status, res.message);
+      const invalidHit = isInvalidKeyError(res.status, res.message);
+
+      if (quotaHit) {
+        const cooldownSec = keyItem.errorCount >= 3 ? 300 : 60;
+        if (keyItem.id > 0) {
+          await markGeminiKeyFailure(
+            keyItem.id,
+            'cooldown',
+            `Limit tugadi — ${cooldownSec}s kutishda`,
+            cooldownSec
+          ).catch(() => {});
+        }
+      } else if (invalidHit) {
+        if (keyItem.id > 0) {
+          await markGeminiKeyFailure(
+            keyItem.id,
+            'invalid',
+            'API kalit noto‘g‘ri yoki ruxsat yo‘q'
+          ).catch(() => {});
+        }
+      } else if (keyItem.id > 0) {
+        await markGeminiKeyFailure(keyItem.id, 'cooldown', res.message, 30).catch(() => {});
+      }
+
+      skippedAttempts.push({
+        provider: 'gemini_pool',
+        label: keyItem.label,
+        reason: quotaHit ? 'Limit tugadi (429)' : invalidHit ? 'Noto‘g‘ri kalit' : 'Vaqtincha xatolik',
+      });
+    }
+
+    geminiFailureMsg =
+      'AI xizmati hozircha band yoki limiti tugagan. Birozdan keyin qayta urinib ko‘ring.';
+  }
+
+  // 3. In 'auto' mode ONLY, fall back to OmniRoute if an HTTPS tunnel URL (or allowed local URL) is configured
   if (
     options.forceProvider !== 'gemini_pool' &&
     !hasMedia &&
-    (mode === 'omniroute' || mode === 'auto') &&
-    omniUrl
+    mode === 'auto' &&
+    canCallOmniRoute
   ) {
     const omniRes = await callOmniRoute({
       url: omniUrl,
@@ -304,175 +511,13 @@ export async function generateAiReplyWithFailover(options: {
       options.userId,
       'WARNING',
       'ai',
-      `OmniRoute javob bermadi (${omniRes.message})${mode === 'auto' ? ' — Gemini kalitlar pooliga o‘tilmoqda.' : ''}`
+      `OmniRoute zaxirasi javob bermadi (${omniRes.message})`
     ).catch(() => {});
-
-    if (mode === 'omniroute') {
-      return {
-        ok: false,
-        message: `OmniRoute xatoligi: ${omniRes.message}`,
-        skippedAttempts,
-      };
-    }
-  } else if (!hasMedia && mode === 'omniroute' && !omniUrl) {
-    return {
-      ok: false,
-      message: 'OmniRoute URL sozlanmagan. Sozlamalar → AI va Kalitlar bo‘limida kiriting.',
-      skippedAttempts,
-    };
-  } else if (hasMedia && mode === 'omniroute') {
-    await appendAgentLog(
-      options.userId,
-      'INFO',
-      'ai',
-      'Media (ovoz/GIF/stiker/rasm) uchun Gemini multimodal ishlatilmoqda.'
-    ).catch(() => {});
-  }
-
-  // 2. Try Gemini API Key Rotation Pool (with automatic cooldown & failover)
-  const keys = await listGeminiKeysDecrypted(options.userId);
-  const now = Date.now();
-  const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
-
-  // Prefer keys not currently in cooldown; if all are in cooldown, try the one expiring soonest last-resort.
-  const readyKeys = enabledKeys.filter(
-    (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
-  );
-  const coolingKeys = enabledKeys
-    .filter((k) => k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil.getTime() > now)
-    .sort((a, b) => (a.cooldownUntil?.getTime() ?? 0) - (b.cooldownUntil?.getTime() ?? 0));
-
-  const candidates = [...readyKeys, ...coolingKeys];
-
-  // If user has no saved Gemini keys, fall back to server process.env.GEMINI_API_KEY only if present
-  if (candidates.length === 0) {
-    const envKey = getServerConfig().keys.geminiApiKey;
-    if (!envKey) {
-      return {
-        ok: false,
-        message:
-          'Faol Gemini API kaliti topilmadi. Sozlamalar → AI va Kalitlar bo‘limida kamida 1 ta kalit qo‘shing.',
-        skippedAttempts,
-      };
-    }
-    const envRes = await callSingleGeminiKey({
-      apiKey: envKey,
-      model: geminiModel,
-      systemPrompt: options.systemPrompt,
-      history: options.history,
-      userMessage: options.userMessage,
-      mediaParts: options.mediaParts,
-    });
-    if (envRes.ok) {
-      return {
-        ok: true,
-        text: envRes.text,
-        provider: 'gemini_pool',
-        model: geminiModel,
-        keyLabel: 'Server GEMINI_API_KEY',
-        latencyMs: envRes.latencyMs,
-        skippedAttempts,
-      };
-    }
-    skippedAttempts.push({
-      provider: 'gemini_pool',
-      label: 'Server GEMINI_API_KEY',
-      reason: envRes.message,
-    });
-    return {
-      ok: false,
-      message: `Gemini xatoligi: ${envRes.message}`,
-      skippedAttempts,
-    };
-  }
-
-  // Deterministic round-robin cursor per user so Gemini keys alternate evenly across calls
-  const cursorMap = getGeminiKeyCursorMap();
-  let orderedCandidates: typeof candidates;
-  if (readyKeys.length > 1) {
-    const startOffset = (cursorMap.get(options.userId) ?? 0) % readyKeys.length;
-    orderedCandidates = [
-      ...readyKeys.slice(startOffset),
-      ...readyKeys.slice(0, startOffset),
-      ...coolingKeys,
-    ];
-  } else {
-    orderedCandidates = candidates;
-  }
-
-  for (const keyItem of orderedCandidates) {
-    const res = await callSingleGeminiKey({
-      apiKey: keyItem.apiKey,
-      model: geminiModel,
-      systemPrompt: options.systemPrompt,
-      history: options.history,
-      userMessage: options.userMessage,
-      mediaParts: options.mediaParts,
-    });
-
-    if (res.ok) {
-      if (readyKeys.length > 1) {
-        const succeededIdx = readyKeys.findIndex((k) => k.id === keyItem.id);
-        if (succeededIdx >= 0) {
-          cursorMap.set(options.userId, (succeededIdx + 1) % readyKeys.length);
-        }
-      }
-      await markGeminiKeySuccess(keyItem.id).catch(() => {});
-      return {
-        ok: true,
-        text: res.text,
-        provider: 'gemini_pool',
-        model: geminiModel,
-        keyLabel: `${keyItem.label} (${keyItem.keyMask})`,
-        latencyMs: res.latencyMs,
-        skippedAttempts,
-      };
-    }
-
-    const quotaHit = isQuotaError(res.status, res.message);
-    const invalidHit = isInvalidKeyError(res.status, res.message);
-
-    if (quotaHit) {
-      const cooldownSec = keyItem.errorCount >= 3 ? 300 : 60;
-      await markGeminiKeyFailure(
-        keyItem.id,
-        'cooldown',
-        `Limit tugadi — ${cooldownSec}s kutishda`,
-        cooldownSec
-      ).catch(() => {});
-      await appendAgentLog(
-        options.userId,
-        'WARNING',
-        'ai',
-        `${keyItem.label} (${keyItem.keyMask}) limiti tugadi — keyingi Gemini kalitga o‘tilmoqda.`
-      ).catch(() => {});
-    } else if (invalidHit) {
-      await markGeminiKeyFailure(
-        keyItem.id,
-        'invalid',
-        'API kalit noto‘g‘ri yoki ruxsat yo‘q'
-      ).catch(() => {});
-      await appendAgentLog(
-        options.userId,
-        'ERROR',
-        'ai',
-        `${keyItem.label} (${keyItem.keyMask}) yaroqsiz deb belgilandi.`
-      ).catch(() => {});
-    } else {
-      await markGeminiKeyFailure(keyItem.id, 'cooldown', res.message, 30).catch(() => {});
-    }
-
-    skippedAttempts.push({
-      provider: 'gemini_pool',
-      label: `${keyItem.label} (${keyItem.keyMask})`,
-      reason: quotaHit ? 'Limit tugadi (429)' : invalidHit ? 'Noto‘g‘ri kalit' : res.message,
-    });
   }
 
   return {
     ok: false,
-    message:
-      'Barcha Gemini API kalitlari xatolik yoki limit holatida. Yangi kalit qo‘shing yoki kutish tugashini kuting.',
+    message: geminiFailureMsg,
     skippedAttempts,
   };
 }
@@ -588,7 +633,24 @@ export async function streamAiReplyWithFailover(options: {
   const geminiModel = (options.overrideGeminiModel || secrets.geminiModel || 'gemini-helium').trim();
   const skippedAttempts: Array<{ provider: string; label: string; reason: string }> = [];
 
-  const keys = await listGeminiKeysDecrypted(options.userId);
+  const globalAi = await readGlobalAiSettings();
+  const globalEnabled = globalAi.geminiApiKeys
+    .filter((k) => k.enabled && k.status !== 'invalid')
+    .map((k, idx) => ({
+      id: 0,
+      label: k.label || `Global #${idx + 1}`,
+      apiKey: k.apiKey,
+      keyMask: k.keyMask,
+      enabled: true,
+      status: k.status,
+      cooldownUntil: null as Date | null,
+      lastError: '',
+      successCount: 0,
+      errorCount: 0,
+      sortOrder: k.sortOrder,
+    }));
+
+  const keys = globalEnabled.length > 0 ? globalEnabled : await listGeminiKeysDecrypted(options.userId);
   const now = Date.now();
   const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
   const readyKeys = enabledKeys.filter(
@@ -674,13 +736,13 @@ export async function streamAiReplyWithFailover(options: {
         const idx = readyKeys.findIndex((k) => k.id === keyItem.id);
         if (idx >= 0) cursorMap.set(options.userId, (idx + 1) % readyKeys.length);
       }
-      await markGeminiKeySuccess(keyItem.id).catch(() => {});
+      if (keyItem.id > 0) await markGeminiKeySuccess(keyItem.id).catch(() => {});
       return {
         ok: true,
         text: res.text,
         provider: 'gemini_pool',
         model: geminiModel,
-        keyLabel: `${keyItem.label} (${keyItem.keyMask})`,
+        keyLabel: keyItem.label,
         latencyMs: res.latencyMs,
         skippedAttempts,
       };
@@ -693,26 +755,28 @@ export async function streamAiReplyWithFailover(options: {
 
     const quotaHit = isQuotaError(res.status, res.message);
     const invalidHit = isInvalidKeyError(res.status, res.message);
-    if (quotaHit) {
-      await markGeminiKeyFailure(
-        keyItem.id,
-        'cooldown',
-        `Limit tugadi — 60s kutishda`,
-        60
-      ).catch(() => {});
-    } else if (invalidHit) {
-      await markGeminiKeyFailure(
-        keyItem.id,
-        'invalid',
-        'API kalit noto‘g‘ri yoki ruxsat yo‘q'
-      ).catch(() => {});
-    } else {
-      await markGeminiKeyFailure(keyItem.id, 'cooldown', res.message, 30).catch(() => {});
+    if (keyItem.id > 0) {
+      if (quotaHit) {
+        await markGeminiKeyFailure(
+          keyItem.id,
+          'cooldown',
+          `Limit tugadi — 60s kutishda`,
+          60
+        ).catch(() => {});
+      } else if (invalidHit) {
+        await markGeminiKeyFailure(
+          keyItem.id,
+          'invalid',
+          'API kalit noto‘g‘ri yoki ruxsat yo‘q'
+        ).catch(() => {});
+      } else {
+        await markGeminiKeyFailure(keyItem.id, 'cooldown', res.message, 30).catch(() => {});
+      }
     }
     skippedAttempts.push({
       provider: 'gemini_pool',
-      label: `${keyItem.label} (${keyItem.keyMask})`,
-      reason: quotaHit ? 'Limit tugadi (429)' : invalidHit ? 'Noto‘g‘ri kalit' : res.message,
+      label: keyItem.label,
+      reason: quotaHit ? 'Limit tugadi (429)' : invalidHit ? 'Noto‘g‘ri kalit' : 'Vaqtincha xatolik',
     });
   }
 

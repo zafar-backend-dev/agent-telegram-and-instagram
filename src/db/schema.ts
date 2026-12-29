@@ -26,7 +26,7 @@ export const agentSettings = pgTable('agent_settings', {
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull()
     .unique(),
-  aiProviderMode: text('ai_provider_mode').notNull().default('auto'),
+  aiProviderMode: text('ai_provider_mode').notNull().default('gemini_pool'),
   omniRouteUrl: text('omni_route_url').notNull().default(''),
   omniRouteModel: text('omni_route_model').notNull().default('smart-coder'),
   omniRouteApiKeyEnc: text('omni_route_api_key_enc').notNull().default(''),
@@ -43,6 +43,44 @@ export const agentSettings = pgTable('agent_settings', {
   pexelsApiKeyMask: text('pexels_api_key_mask').notNull().default(''),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
+
+export const aiSettings = pgTable('ai_settings', {
+  id: serial('id').primaryKey(),
+  userId: text('user_id').notNull().unique(),
+  providerMode: text('provider_mode').notNull().default('gemini_pool'),
+  omniRouteUrl: text('omni_route_url').notNull().default(''),
+  omniRouteApiKey: text('omni_route_api_key').notNull().default(''),
+  omniRouteApiKeyMask: text('omni_route_api_key_mask').notNull().default(''),
+  omniRouteModel: text('omni_route_model').notNull().default('smart-coder'),
+  geminiModel: text('gemini_model').notNull().default('gemini-helium'),
+  geminiApiKeys: jsonb('gemini_api_keys')
+    .$type<Array<Record<string, unknown> | string>>()
+    .notNull()
+    .default([]),
+  ttsConfig: jsonb('tts_config')
+    .$type<Record<string, unknown>>()
+    .notNull()
+    .default({}),
+  telegramSession: jsonb('telegram_session')
+    .$type<Record<string, unknown>>()
+    .notNull()
+    .default({}),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const userIntegrations = pgTable(
+  'user_integrations',
+  {
+    id: serial('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    platform: text('platform').notNull(), // 'telegram' | 'instagram' | 'youtube'
+    credentialsEncrypted: text('credentials_encrypted').notNull().default(''),
+    status: text('status').notNull().default('disconnected'), // 'connected' | 'disconnected' | 'coming_soon' | 'error'
+    metaJson: jsonb('meta_json').$type<Record<string, unknown>>().notNull().default({}),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex('user_integrations_user_platform_idx').on(t.userId, t.platform)]
+);
 
 export const geminiApiKeys = pgTable('gemini_api_keys', {
   id: serial('id').primaryKey(),

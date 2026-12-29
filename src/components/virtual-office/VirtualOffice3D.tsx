@@ -41,6 +41,7 @@ export interface VirtualOffice3DProps {
   speakingLevel: number;
   officeActive: boolean;
   fpsTarget: 30 | 60;
+  lowQuality?: boolean;
   resetCameraSignal: number;
   colleaguePair: { fromId: string; toId: string; at: number } | null;
   onSelectEmployee: (employeeId: string) => void;
@@ -97,6 +98,7 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
   speakingLevel,
   officeActive,
   fpsTarget,
+  lowQuality = false,
   resetCameraSignal,
   colleaguePair,
   onSelectEmployee,
@@ -116,6 +118,7 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     speakingLevel,
     officeActive,
     fpsTarget,
+    lowQuality,
     colleaguePair,
     cameraMode,
     onSelectEmployee,
@@ -130,6 +133,7 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     speakingLevel,
     officeActive,
     fpsTarget,
+    lowQuality,
     colleaguePair,
     cameraMode,
     onSelectEmployee,
@@ -242,9 +246,9 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: true,
+        antialias: !lowQuality,
         alpha: false,
-        powerPreference: 'high-performance',
+        powerPreference: lowQuality ? 'low-power' : 'default',
       });
     } catch {
       setWebglError(true);
@@ -252,13 +256,14 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     }
 
     const isSoftware = detectSoftwareGl(renderer.getContext());
-    renderer.setPixelRatio(isSoftware ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    const perfLow = lowQuality || isSoftware;
+    renderer.setPixelRatio(perfLow ? 1 : Math.min(window.devicePixelRatio || 1, 1.25));
     renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.06;
-    renderer.shadowMap.enabled = !isSoftware;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMappingExposure = 1.04;
+    renderer.shadowMap.enabled = !perfLow;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     container.innerHTML = '';
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
@@ -273,15 +278,17 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
-    const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), isSoftware ? 2 : 8);
+    const maxAnisotropy = perfLow ? 1 : Math.min(renderer.capabilities.getMaxAnisotropy(), 2);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0c1326);
-    scene.fog = new THREE.FogExp2(0x111a31, 0.024);
+    scene.fog = new THREE.FogExp2(0x111a31, 0.022);
 
-    // Custom sunset-office HDRI/PMREM environment map
-    const sunsetEnv = createSunsetOfficeEnvironment(renderer);
-    scene.environment = sunsetEnv.texture;
+    // Lightweight HDRI/PMREM environment map (skipped in lowQuality for fast boot & low GPU)
+    const sunsetEnv = perfLow ? null : createSunsetOfficeEnvironment(renderer);
+    if (sunsetEnv) {
+      scene.environment = sunsetEnv.texture;
+    }
 
     const camera = new THREE.PerspectiveCamera(
       54,
@@ -314,19 +321,19 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     const hemi = new THREE.HemisphereLight(0xc2d2ff, 0x3b3446, 0.78);
     scene.add(hemi);
 
-    const sunKey = new THREE.DirectionalLight(0xffb874, 1.72);
+    const sunKey = new THREE.DirectionalLight(0xffb874, perfLow ? 1.95 : 1.72);
     sunKey.position.set(-6.5, 4.4, 2.5);
-    sunKey.castShadow = !isSoftware;
-    sunKey.shadow.mapSize.set(isSoftware ? 512 : 2048, isSoftware ? 512 : 2048);
-    sunKey.shadow.radius = 3.5;
+    sunKey.castShadow = !perfLow;
+    sunKey.shadow.mapSize.set(perfLow ? 256 : 1024, perfLow ? 256 : 1024);
+    sunKey.shadow.radius = 2;
     sunKey.shadow.camera.near = 0.5;
-    sunKey.shadow.camera.far = 22;
+    sunKey.shadow.camera.far = 20;
     sunKey.shadow.camera.left = -7.5;
     sunKey.shadow.camera.right = 7.5;
     sunKey.shadow.camera.top = 6;
     sunKey.shadow.camera.bottom = -6;
-    sunKey.shadow.bias = -0.00035;
-    sunKey.shadow.normalBias = 0.022;
+    sunKey.shadow.bias = -0.0005;
+    sunKey.shadow.normalBias = 0.025;
     scene.add(sunKey);
 
     const skyFill = new THREE.DirectionalLight(0x88c0ff, 1.0);
@@ -391,10 +398,10 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
       scene.add(m);
     });
 
-    // --- Floating Sunset Dust Motes ---
-    const dustCount = 240;
-    const dustPositions = new Float32Array(dustCount * 3);
-    const dustSeeds = new Float32Array(dustCount);
+    // --- Floating Sunset Dust Motes (reduced/disabled for smooth low-power rendering) ---
+    const dustCount = perfLow ? 0 : 48;
+    const dustPositions = new Float32Array(Math.max(1, dustCount) * 3);
+    const dustSeeds = new Float32Array(Math.max(1, dustCount));
     for (let i = 0; i < dustCount; i++) {
       dustPositions[i * 3] = (Math.random() - 0.5) * 10.6;
       dustPositions[i * 3 + 1] = 0.4 + Math.random() * 3.5;
@@ -407,11 +414,12 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
       color: 0xffdfba,
       size: 0.028,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.45,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const dustPoints = new THREE.Points(dustGeo, dustMat);
+    dustPoints.visible = dustCount > 0;
     scene.add(dustPoints);
 
     // --- Procedural PBR Textures ---
@@ -435,19 +443,17 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     // --- Office Architectural Shell ---
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(22, 16),
-      new THREE.MeshPhysicalMaterial({
+      new THREE.MeshStandardMaterial({
         map: floorTex,
         roughnessMap: floorRough,
-        bumpMap: floorBump,
-        bumpScale: 0.009,
-        roughness: 0.85,
-        metalness: 0.08,
-        clearcoat: 0.22,
-        clearcoatRoughness: 0.34,
+        bumpMap: perfLow ? null : floorBump,
+        bumpScale: 0.008,
+        roughness: 0.88,
+        metalness: 0.05,
       })
     );
     floor.rotation.x = -Math.PI / 2;
-    floor.receiveShadow = true;
+    floor.receiveShadow = !perfLow;
     scene.add(floor);
 
     const ceil = new THREE.Mesh(
@@ -490,17 +496,15 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
 
     const marbleWall = new THREE.Mesh(
       new THREE.BoxGeometry(8.8, 4.25, 0.25),
-      new THREE.MeshPhysicalMaterial({
+      new THREE.MeshStandardMaterial({
         map: marbleTex,
         roughnessMap: marbleRough,
         roughness: 0.72,
-        metalness: 0.14,
-        clearcoat: 0.45,
-        clearcoatRoughness: 0.22,
+        metalness: 0.1,
       })
     );
     marbleWall.position.set(2.35, 2.125, -4.65);
-    marbleWall.receiveShadow = true;
+    marbleWall.receiveShadow = !perfLow;
     scene.add(marbleWall);
 
     const wallLogo = new THREE.Mesh(
@@ -561,16 +565,12 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
 
     const windowPane = new THREE.Mesh(
       new THREE.PlaneGeometry(11.4, 4.25),
-      new THREE.MeshPhysicalMaterial({
+      new THREE.MeshStandardMaterial({
         color: 0xaad4ff,
         transparent: true,
-        opacity: 0.08,
-        roughness: 0.04,
-        metalness: 0.05,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
-        reflectivity: 1.0,
-        envMapIntensity: 1.4,
+        opacity: 0.06,
+        roughness: 0.18,
+        metalness: 0.04,
         side: THREE.DoubleSide,
       })
     );
@@ -597,14 +597,12 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
 
     const glassWall = new THREE.Mesh(
       new THREE.PlaneGeometry(10.5, 4.25),
-      new THREE.MeshPhysicalMaterial({
+      new THREE.MeshStandardMaterial({
         color: 0x93c5fd,
         transparent: true,
-        opacity: 0.11,
-        roughness: 0.04,
-        metalness: 0.08,
-        clearcoat: 1.0,
-        envMapIntensity: 1.35,
+        opacity: 0.08,
+        roughness: 0.18,
+        metalness: 0.05,
         side: THREE.DoubleSide,
       })
     );
@@ -631,13 +629,11 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     scene.add(stand);
 
     const chromeGlobe = new THREE.Mesh(
-      new THREE.SphereGeometry(0.28, 36, 28),
-      new THREE.MeshPhysicalMaterial({
-        color: 0xf1f5f9,
-        roughness: 0.04,
-        metalness: 1.0,
-        clearcoat: 1.0,
-        envMapIntensity: 1.35,
+      new THREE.SphereGeometry(0.28, perfLow ? 16 : 24, perfLow ? 12 : 18),
+      new THREE.MeshStandardMaterial({
+        color: 0xdbeafe,
+        roughness: 0.18,
+        metalness: 0.78,
       })
     );
     chromeGlobe.position.set(-4.35, 0.84, 0.45);
@@ -709,6 +705,25 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
           const dropY = -(loaded.standingHipY - seatedHipY);
           rig.seatedDropY = dropY;
           loaded.group.position.set(0, dropY, -0.02);
+
+          // Apply initial seated bone pose once immediately so passive agents look natural with 0 CPU overhead
+          const b0 = loaded.bones;
+          if (b0 && !findAnimationAction(loaded.actions, ['sit'])) {
+            restoreRigRestQuats(b0, loaded.restQuats);
+            loaded.group.updateMatrixWorld(true);
+            const initQ = new THREE.Quaternion();
+            loaded.group.getWorldQuaternion(initQ);
+            applyWorldAxisBoneDelta(b0.leftUpLeg, [1, 0, 0], -1.5, initQ, true);
+            applyWorldAxisBoneDelta(b0.leftUpLeg, [0, 0, 1], 0.08, initQ, true);
+            applyWorldAxisBoneDelta(b0.rightUpLeg, [1, 0, 0], -1.5, initQ, true);
+            applyWorldAxisBoneDelta(b0.rightUpLeg, [0, 0, 1], -0.08, initQ, true);
+            applyWorldAxisBoneDelta(b0.leftLeg, [1, 0, 0], 1.48, initQ, true);
+            applyWorldAxisBoneDelta(b0.rightLeg, [1, 0, 0], 1.48, initQ, true);
+            applyWorldAxisBoneDelta(b0.leftArm, [1, 0, 0], -0.52, initQ, true);
+            applyWorldAxisBoneDelta(b0.rightArm, [1, 0, 0], -0.52, initQ, true);
+            applyWorldAxisBoneDelta(b0.leftForeArm, [1, 0, 0], -0.9, initQ, true);
+            applyWorldAxisBoneDelta(b0.rightForeArm, [1, 0, 0], -0.9, initQ, true);
+          }
 
           loadedIds.add(emp.id);
           setLoadProgress({ loaded: loadedIds.size, total: totalCount });
@@ -877,16 +892,6 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
     const velocity = new THREE.Vector2(0, 0);
     const deskObstacles = employees.map((e) => ({ x: e.seatPos[0], z: e.seatPos[2] - 0.52 }));
 
-    const activityPoolByAgent = (emp: VirtualEmployee): EmployeeActivity[] => {
-      if (emp.defaultActivity === 'typing') {
-        return ['typing', 'typing', 'typing', 'reading', 'thinking'];
-      }
-      if (emp.defaultActivity === 'talking') {
-        return ['talking_colleague', 'talking_colleague', 'looking_around', 'thinking', 'reading'];
-      }
-      return ['reading', 'thinking', 'talking_colleague', 'looking_around'];
-    };
-
     let rafId = 0;
     let lastRenderAt = 0;
     const clock = new THREE.Clock();
@@ -896,7 +901,8 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
       rafId = requestAnimationFrame(animate);
 
       const nowMs = performance.now();
-      const targetInterval = propsRef.current.fpsTarget === 60 ? 15 : 31;
+      const effectiveFps = perfLow ? 24 : propsRef.current.fpsTarget;
+      const targetInterval = 1000 / effectiveFps - 1;
       if (nowMs - lastRenderAt < targetInterval) return;
       lastRenderAt = nowMs;
 
@@ -904,18 +910,19 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
       const t = clock.getElapsedTime();
       const state = propsRef.current;
 
-      // Dust motes + volumetric shafts
-      const dAttr = dustPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
-      for (let i = 0; i < dustCount; i++) {
-        const seed = dustSeeds[i];
-        let y = dAttr.getY(i) + Math.sin(t * 0.45 + seed) * dt * 0.038;
-        if (y > 3.92) y = 0.42;
-        if (y < 0.35) y = 3.85;
-        dAttr.setY(i, y);
-        dAttr.setX(i, dAttr.getX(i) + Math.cos(t * 0.28 + seed) * dt * 0.024);
+      // Dust motes + gentle volumetric shaft shimmer (skipped on low-power devices)
+      if (dustCount > 0) {
+        const dAttr = dustPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+        for (let i = 0; i < dustCount; i++) {
+          const seed = dustSeeds[i];
+          let y = dAttr.getY(i) + Math.sin(t * 0.35 + seed) * dt * 0.028;
+          if (y > 3.92) y = 0.42;
+          if (y < 0.35) y = 3.85;
+          dAttr.setY(i, y);
+        }
+        dAttr.needsUpdate = true;
       }
-      dAttr.needsUpdate = true;
-      shaftMat.opacity = 0.34 + Math.sin(t * 0.34) * 0.05;
+      shaftMat.opacity = perfLow ? 0.24 : 0.3 + Math.sin(t * 0.28) * 0.04;
 
       // Camera movement
       if (state.cameraMode === 'orbit') {
@@ -1028,9 +1035,11 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
         pulseLineMat.opacity = THREE.MathUtils.damp(pulseLineMat.opacity, 0, 5, dt);
       }
 
-      // Animate every real FBX/GLB character cleanly SEATED, STANDING, WALKING, or RETURNING!
+      // Animate only the active/called agent (Javlon by default) every frame;
+      // keep passive seated agents stationary so CPU/GPU stay cool and never freeze!
       rigsMap.forEach((rig) => {
         const isCalled = state.activeEmployeeId === rig.employee.id;
+        const isPrimaryAnimated = isCalled || (rig.employee.id === 'javlon' && !state.activeEmployeeId);
         const p = rig.phase;
         const requestedPosture: EmployeePosture =
           state.employeePostures?.[rig.employee.id] ?? 'seated';
@@ -1039,24 +1048,21 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
         }
 
         if (rig.loadingRing.visible) {
-          rig.loadingRing.scale.setScalar(0.92 + Math.sin(t * 4 + p) * 0.08);
+          rig.loadingRing.scale.setScalar(0.94 + Math.sin(t * 3 + p) * 0.06);
         }
 
-        const targetAura = isCalled ? (state.isSpeaking ? 0.9 : 0.6) + Math.sin(t * 5) * 0.12 : 0;
+        const targetAura = isCalled ? (state.isSpeaking ? 0.85 : 0.55) : 0;
         rig.auraMat.opacity = THREE.MathUtils.damp(rig.auraMat.opacity, targetAura, 6, dt);
 
-        // Autonomous seated state scheduler (only runs when sitting quietly at own desk)
-        if (!isCalled && rig.posture === 'seated' && state.officeActive && t >= rig.nextSwitchAt) {
-          const pool = activityPoolByAgent(rig.employee);
-          const next = pool[Math.floor(Math.random() * pool.length)];
-          rig.activity = next;
-          rig.nextSwitchAt = t + 6.0 + Math.random() * 6.5;
-          state.onActivityChange?.(rig.employee.id, next);
-        }
-
-        // Physical posture state machine (seated ↔ standing ↔ walking_to_boss ↔ returning)
         const isMoving = rig.posture === 'walking_to_boss' || rig.posture === 'returning';
         const isUpright = rig.posture !== 'seated';
+
+        // Skip expensive skeletal mixer + bone matrix recalculations for passive seated agents
+        if (!isPrimaryAnimated && !isMoving && !isUpright) {
+          rig.chairPivot.rotation.y = THREE.MathUtils.damp(rig.chairPivot.rotation.y, 0, 3, dt);
+          return;
+        }
+
         const targetStand = isUpright ? 1 : 0;
         rig.standProgress = THREE.MathUtils.damp(rig.standProgress, targetStand, 4.4, dt);
         const s = rig.standProgress;
@@ -1317,10 +1323,10 @@ export const VirtualOffice3D: React.FC<VirtualOffice3DProps> = ({
       emblemTex.dispose();
       Object.values(sharedMaps).forEach((tx) => tx.dispose());
       Object.values(screenTextures).forEach((tx) => tx.dispose());
-      sunsetEnv.dispose();
+      sunsetEnv?.dispose();
       renderer.dispose();
     };
-  }, [employeeSignature]);
+  }, [employeeSignature, lowQuality]);
 
   if (webglError) {
     return (

@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import type { AgentChatSnapshot } from '../types';
-import { fetchAgentChatContext, streamAgentChatMessage } from '../services/api';
+import {
+  fetchAgentChatContext,
+  sendAgentChatMessage,
+  streamAgentChatMessage,
+} from '../services/api';
 import { VirtualOffice3D } from '../components/virtual-office/VirtualOffice3D';
 import { PhotorealOfficeStage } from '../components/virtual-office/PhotorealOfficeStage';
 import {
@@ -19,12 +24,12 @@ import {
 } from '../components/virtual-office/OfficeModals';
 import {
   getCommandAckReply,
-  matchCalledEmployee,
+  markUserInteracted,
   parseEmployeeCommand,
   speakEmployeeText,
-  startSpeechListener,
+  unlockAudioPlayback,
   type EmployeePhysicalCommand,
-  type SpeechRecHandle,
+  type TtsErrorInfo,
 } from '../components/virtual-office/officeVoice';
 import {
   AVATAR_POOL,
@@ -51,12 +56,12 @@ interface AgentChatViewProps {
 }
 
 const STORAGE_KEYS = {
-  employees: 'agent_vo_employees_v5',
+  employees: 'agent_vo_employees_v8',
   tasks: 'agent_vo_tasks_v2',
   messages: 'agent_vo_messages_v1',
   colleagueLogs: 'agent_vo_colleagues_v1',
   notifications: 'agent_vo_notifications_v1',
-  settings: 'agent_vo_settings_v2',
+  settings: 'agent_vo_settings_v6',
 };
 
 function readJsonStorage<T>(key: string, fallback: T): T {
@@ -85,6 +90,11 @@ function hydrateEmployees(): VirtualEmployee[] {
         (emp.avatar.startsWith('data:') || emp.avatar.startsWith('/') || emp.avatar.startsWith('http'))
           ? emp.avatar
           : AVATAR_POOL[idx % AVATAR_POOL.length]),
+      statusKind: fresh?.statusKind ?? emp.statusKind,
+      statusLabel: fresh?.statusLabel ?? emp.statusLabel,
+      telegramActive: fresh?.telegramActive ?? false,
+      voiceName: fresh?.voiceName ?? emp.voiceName,
+      gender: fresh?.gender ?? emp.gender,
       outfitColor: fresh?.outfitColor ?? emp.outfitColor,
       accentColor: fresh?.accentColor ?? emp.accentColor,
       hairColor: fresh?.hairColor ?? emp.hairColor,
@@ -163,7 +173,26 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
   });
   const [settings, setSettings] = useState<OfficeSettings>(() => {
     const saved = readJsonStorage<Partial<OfficeSettings>>(STORAGE_KEYS.settings, {});
-    return { ...DEFAULT_SETTINGS, ...saved };
+    const safeLang =
+      saved.language === 'tr' || saved.language === 'ru'
+        ? 'uz'
+        : saved.language ?? DEFAULT_SETTINGS.language;
+    const safeEngine: OfficeSettings['ttsEngine'] =
+      saved.ttsEngine === 'off' ? 'off' : 'gemini';
+    return {
+      ...DEFAULT_SETTINGS,
+      ...saved,
+      ttsEngine: safeEngine,
+      language: safeLang,
+      lowQuality:
+        typeof saved.lowQuality === 'boolean'
+          ? saved.lowQuality
+          : DEFAULT_SETTINGS.lowQuality,
+      fpsTarget:
+        saved.fpsTarget === 30 || saved.fpsTarget === 60
+          ? saved.fpsTarget
+          : DEFAULT_SETTINGS.fpsTarget,
+    };
   });
 
   // Initial state matches the reference screenshot 1:1 (Javlon facing boss with glowing popup)
@@ -181,10 +210,10 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
   const [quickDraft, setQuickDraft] = useState('');
   const [sendingAi, setSendingAi] = useState(false);
 
-  const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [speakingLevel, setSpeakingLevel] = useState(0);
+  const [ttsError, setTtsError] = useState<TtsErrorInfo | null>(null);
 
   const [employeeActivities, setEmployeeActivities] = useState<Record<string, EmployeeActivity>>({});
   const [employeePostures, setEmployeePostures] = useState<Record<string, EmployeePosture>>({});
@@ -193,7 +222,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Modals / Popovers
-  const [activeDock, setActiveDock] = useState<DockSection>('mic');
+  const [activeDock, setActiveDock] = useState<DockSection>('chat');
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(false);
@@ -210,22 +239,33 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
   });
   const [snapshot, setSnapshot] = useState<AgentChatSnapshot | null>(null);
 
-  // Imperative refs for audio/speech cleanup
-  const speechRecRef = useRef<SpeechRecHandle | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const meterRafRef = useRef<number | null>(null);
+  // Imperative refs for speech cleanup & fresh async callbacks
+  const chatAbortRef = useRef<AbortController | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsStopRef = useRef<(() => void) | null>(null);
-  const isListeningRef = useRef(false);
-  const activeEmployeeIdRef = useRef<string | null>(activeEmployeeId);
+  const lastTtsRef = useRef<{ employee: VirtualEmployee; text: string } | null>(null);
   const employeesRef = useRef(employees);
   const settingsRef = useRef(settings);
+  const messagesRef = useRef(messages);
+  const tasksRef = useRef(tasks);
 
-  isListeningRef.current = isListening;
-  activeEmployeeIdRef.current = activeEmployeeId;
   employeesRef.current = employees;
   settingsRef.current = settings;
+  messagesRef.current = messages;
+  tasksRef.current = tasks;
+
+  // Unlock Web Audio playback cleanly on the user's first interaction for Gemini TTS (uz-UZ)
+  useEffect(() => {
+    const unlockOnce = () => {
+      markUserInteracted();
+    };
+    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+    window.addEventListener('keydown', unlockOnce, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+    };
+  }, []);
 
   // Persist changes to localStorage
   useEffect(() => {
@@ -384,9 +424,12 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
   const speakForEmployee = useCallback(
     async (employee: VirtualEmployee, text: string) => {
       stopSpeaking();
+      if (settingsRef.current.ttsEngine === 'off') return;
+      lastTtsRef.current = { employee, text };
+      setTtsError(null);
       const ctrl = new AbortController();
       ttsAbortRef.current = ctrl;
-      setIsSpeaking(true);
+      setIsSpeaking(false);
 
       const handle = await speakEmployeeText({
         text,
@@ -395,54 +438,45 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         engine: settingsRef.current.ttsEngine,
         signal: ctrl.signal,
         onStart: () => {
+          setTtsError(null);
           setIsSpeaking(true);
         },
         onAudioLevel: (lvl) => {
           setSpeakingLevel(lvl);
-          if (!isListeningRef.current) setAudioLevel(lvl);
+          setAudioLevel(lvl);
         },
-        onUnavailable: (reason) => {
-          onNotify?.('info', reason);
+        onError: (errInfo) => {
+          if (ttsAbortRef.current !== ctrl) return;
+          setIsSpeaking(false);
+          setSpeakingLevel(0);
+          setAudioLevel(0);
+          setTtsError(errInfo);
+          onNotify?.(
+            'error',
+            `${errInfo.title}${errInfo.apiMessage ? ` — ${errInfo.apiMessage}` : ''}`
+          );
+          pushNotification('Ovoz (TTS) xatoligi', `${errInfo.title}${errInfo.status ? ` [HTTP ${errInfo.status}]` : ''}`, 'warning');
         },
         onEnd: () => {
           if (ttsAbortRef.current === ctrl) {
             setIsSpeaking(false);
             setSpeakingLevel(0);
-            if (!isListeningRef.current) setAudioLevel(0);
+            setAudioLevel(0);
           }
         },
       });
       ttsStopRef.current = handle.stop;
     },
-    [onNotify, stopSpeaking]
+    [onNotify, pushNotification, stopSpeaking]
   );
 
-  const stopListening = useCallback(() => {
-    if (meterRafRef.current) {
-      window.cancelAnimationFrame(meterRafRef.current);
-      meterRafRef.current = null;
-    }
-    speechRecRef.current?.stop();
-    speechRecRef.current = null;
-    if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
-      micStreamRef.current = null;
-    }
-    if (audioCtxRef.current) {
-      void audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
-    }
-    setIsListening(false);
-    setAudioLevel(0);
-  }, []);
-
-  // Cleanup all audio/mic streams on unmount
+  // Cleanup chat & speech streams on unmount
   useEffect(() => {
     return () => {
-      stopListening();
+      chatAbortRef.current?.abort();
       stopSpeaking();
     };
-  }, [stopListening, stopSpeaking]);
+  }, [stopSpeaking]);
 
   const callEmployee = useCallback(
     (empId: string, speakGreeting = true, zoomFocus = true) => {
@@ -454,7 +488,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
       if (zoomFocus) setFocusedView(true);
       setVoiceHeadline(greet.title);
       setVoiceSubtitle(greet.subtitle);
-      setActiveDock('mic');
+      setActiveDock('chat');
 
       if (routeAgentId && routeAgentId !== emp.id) {
         navigate(`/agent-chat/${emp.id}`, { replace: true });
@@ -524,6 +558,44 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         return;
       }
 
+      // 2) Only Javlon is active for Telegram + AI text chat; others remain passive in the office
+      if (emp.id !== 'javlon' && !emp.telegramActive) {
+        const tsPassive = formatOfficeTime(new Date());
+        const passiveReply =
+          'Hozircha men passiv (ofisda) holatdaman. Telegram va faol chat uchun Javlonga murojaat qiling.';
+        setActiveEmployeeId(emp.id);
+        setVoicePopupOpen(true);
+        setVoiceHeadline(`${emp.name}:`);
+        setVoiceSubtitle(passiveReply);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `m-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            employeeId: emp.id,
+            role: 'user',
+            text,
+            timestamp: tsPassive,
+            source,
+          },
+          {
+            id: `m-a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            employeeId: emp.id,
+            role: 'assistant',
+            text: passiveReply,
+            timestamp: tsPassive,
+            source,
+          },
+        ]);
+        if (settingsRef.current.autoSpeakReply) {
+          void speakForEmployee(emp, passiveReply);
+        }
+        return;
+      }
+
+      chatAbortRef.current?.abort();
+      const requestCtrl = new AbortController();
+      chatAbortRef.current = requestCtrl;
+
       const ts = formatOfficeTime(new Date());
       const userMsg: OfficeChatMessage = {
         id: `m-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -553,58 +625,103 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
       ]);
       setSendingAi(true);
 
-      const empHistory = messages
+      const empHistory = messagesRef.current
         .filter((m) => m.employeeId === emp.id && !m.isError && m.text.trim())
         .slice(-10)
         .map((m) => ({ role: m.role, text: m.text, time: m.timestamp }));
 
-      const tasksSummary = tasks
+      const currentTasks = tasksRef.current;
+      const tasksSummary = currentTasks
         .filter((t) => emp.telegramActive || t.assigneeId === emp.id)
         .map((t) => `- ${t.title} [${t.completed ? 'bajarilgan' : 'faol'}]`)
         .join('\n');
 
+      const requestPayload = {
+        message: text,
+        agentMode: emp.personaId,
+        history: empHistory,
+        customEmployee: {
+          name: emp.name,
+          role: emp.role,
+          systemPrompt: emp.systemPrompt,
+          tasksSummary,
+          language: settingsRef.current.language,
+        },
+      };
+
+      const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
+      const isRetryableStatus = (status?: number) =>
+        status === undefined || status === 0 || status === 502 || status === 503 || status === 504;
+
       try {
-        const res = await streamAgentChatMessage(
-          {
-            message: text,
-            agentMode: emp.personaId,
-            history: empHistory,
-            customEmployee: {
-              name: emp.name,
-              role: emp.role,
-              systemPrompt: emp.systemPrompt,
-              tasksSummary,
-              language: settingsRef.current.language,
-            },
-          },
-          {
-            onDelta: (_chunk, accumulated) => {
-              setVoiceSubtitle(accumulated);
-              setMessages((prev) =>
-                prev.map((m) => (m.id === aiMsgId ? { ...m, text: accumulated } : m))
-              );
-            },
+        let finalReply = '';
+        let lastErrMessage = '';
+        let serverBusy = false;
+
+        // 2) Try streaming endpoint up to 2 attempts with quick backoff on 502/503/network error
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (requestCtrl.signal.aborted) return;
+          if (attempt > 0) {
+            setVoiceSubtitle('Server band, qayta urinilmoqda...');
+            await sleep(380);
+            if (requestCtrl.signal.aborted) return;
           }
-        );
 
-        let finalReply = res.reply.trim();
+          const streamRes = await streamAgentChatMessage(
+            requestPayload,
+            {
+              onDelta: (_chunk, accumulated) => {
+                if (requestCtrl.signal.aborted) return;
+                setVoiceSubtitle(accumulated);
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === aiMsgId ? { ...m, text: accumulated } : m))
+                );
+              },
+            },
+            requestCtrl.signal
+          );
+
+          if (streamRes.reply.trim()) {
+            finalReply = streamRes.reply.trim();
+            break;
+          }
+          lastErrMessage = streamRes.message || lastErrMessage;
+          if (isRetryableStatus(streamRes.status)) {
+            serverBusy = streamRes.status === 502 || streamRes.status === 503 || streamRes.status === 504;
+          } else {
+            break;
+          }
+        }
+
+        // 3) Unary fallback if SSE stream returned empty or failed
+        if (!finalReply && !requestCtrl.signal.aborted) {
+          const unaryRes = await sendAgentChatMessage(requestPayload);
+          if (unaryRes.ok && unaryRes.data?.reply?.trim()) {
+            finalReply = unaryRes.data.reply.trim();
+          } else {
+            lastErrMessage = unaryRes.message || lastErrMessage;
+            if (unaryRes.status === 502 || unaryRes.status === 503 || unaryRes.status === 504) {
+              serverBusy = true;
+            }
+          }
+        }
+
+        if (requestCtrl.signal.aborted) return;
+
         let usedFallback = false;
-
         if (!finalReply) {
           usedFallback = true;
           finalReply = buildLocalGreetingReply(
             emp,
-            tasks,
+            currentTasks,
             employeesRef.current,
             settingsRef.current.language
           );
-          if (res.message) {
-            pushNotification(
-              `${emp.name} — ofis javobi`,
-              `AI server band bo‘lgani uchun qisqa ofis holati berildi.`,
-              'warning'
-            );
-          }
+          const busyNote = serverBusy
+            ? 'Server band — qisqa ofis holati bilan javob berildi.'
+            : lastErrMessage || 'Server vaqtincha javob bermadi — qisqa ofis javobi berildi.';
+          pushNotification(`${emp.name} — server holati`, busyNote, 'warning');
+          onNotify?.(serverBusy ? 'error' : 'info', busyNote);
         }
 
         setMessages((prev) =>
@@ -628,17 +745,18 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
           )
         );
 
-        if (usedFallback) {
-          onNotify?.('info', `${emp.name} lokal ofis ma’lumotlari asosida javob berdi.`);
+        if (usedFallback && !serverBusy) {
+          // Notification already sent above
         }
 
         if (settingsRef.current.autoSpeakReply) {
           void speakForEmployee(emp, finalReply);
         }
       } catch {
+        if (requestCtrl.signal.aborted) return;
         const fallback = buildLocalGreetingReply(
           emp,
-          tasks,
+          currentTasks,
           employeesRef.current,
           settingsRef.current.language
         );
@@ -647,115 +765,23 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         );
         setVoiceHeadline(`${emp.name}:`);
         setVoiceSubtitle(fallback);
+        onNotify?.('error', 'Server band — qisqa ofis javobi berildi.');
         if (settingsRef.current.autoSpeakReply) {
           void speakForEmployee(emp, fallback);
         }
       } finally {
-        setSendingAi(false);
-      }
-    },
-    [executePhysicalCommand, messages, onNotify, pushNotification, speakForEmployee, tasks]
-  );
-
-  const startListening = useCallback(async () => {
-    stopSpeaking();
-    setVoicePopupOpen(true);
-    setActiveDock('mic');
-
-    // Start Web Audio level meter if browser permits microphone
-    try {
-      if (navigator.mediaDevices?.getUserMedia) {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        micStreamRef.current = stream;
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          const ctx = new AudioCtx();
-          audioCtxRef.current = ctx;
-          const src = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 128;
-          src.connect(analyser);
-          const data = new Uint8Array(analyser.frequencyBinCount);
-          const tick = () => {
-            if (!isListeningRef.current) return;
-            analyser.getByteFrequencyData(data);
-            let sum = 0;
-            for (let i = 0; i < data.length; i++) sum += data[i];
-            const avg = sum / Math.max(1, data.length) / 140;
-            setAudioLevel(Math.min(1, avg));
-            meterRafRef.current = window.requestAnimationFrame(tick);
-          };
-          meterRafRef.current = window.requestAnimationFrame(tick);
+        if (chatAbortRef.current === requestCtrl) {
+          chatAbortRef.current = null;
+          setSendingAi(false);
         }
       }
-    } catch {
-      onNotify?.('error', 'Mikrofonga ruxsat berilmadi. Matn orqali buyruq yozishingiz mumkin.');
-      pushNotification('Mikrofon rad etildi', 'Brauzer sozlamalaridan mikrofon ruxsatini yoqing.', 'warning');
-      return;
-    }
+    },
+    [executePhysicalCommand, onNotify, pushNotification, speakForEmployee]
+  );
 
-    setIsListening(true);
-    isListeningRef.current = true;
-    const greet = GREETING_BY_LANG[settingsRef.current.language] ?? GREETING_BY_LANG.uz;
-    setVoiceHeadline(greet.title);
-    setVoiceSubtitle('Xodim ismini ayting (masalan: "Javlon!", "Sardor!")...');
-
-    const rec = startSpeechListener({
-        lang: settingsRef.current.language,
-        continuous: true,
-        onInterim: (interim) => {
-          setVoiceSubtitle(`"${interim}"`);
-        },
-        onFinal: (finalText) => {
-          const matched = matchCalledEmployee(finalText, employeesRef.current);
-          const cleaned = finalText.trim();
-          if (matched) {
-            // Check if user only called the name or also gave a command
-            const stripped = cleaned
-              .toLowerCase()
-              .replace(matched.name.toLowerCase(), '')
-              .replace(/[!,.\s]+/g, ' ')
-              .trim();
-            if (stripped.length < 4) {
-              callEmployee(matched.id, true);
-              return;
-            }
-            setActiveEmployeeId(matched.id);
-            void handleSendToEmployee(matched.id, cleaned, 'voice');
-            return;
-          }
-          const targetId = activeEmployeeIdRef.current ?? employeesRef.current[0]?.id;
-          if (targetId && cleaned.length >= 3) {
-            void handleSendToEmployee(targetId, cleaned, 'voice');
-          }
-        },
-        onError: (msg) => {
-          onNotify?.('error', msg);
-          stopListening();
-        },
-        onEnd: () => {
-          if (isListeningRef.current) {
-            // Speech recognition stopped automatically — reflect cleanly
-            stopListening();
-          }
-        },
-      });
-
-    speechRecRef.current = rec;
-    if (!rec.supported) {
-      setVoiceSubtitle('Ovoz aniqlash bu brauzerda cheklangan — quyidagi satrga buyruq yozing.');
-    }
-  }, [callEmployee, handleSendToEmployee, onNotify, pushNotification, stopListening, stopSpeaking]);
-
-  const handleToggleMic = useCallback(() => {
-    if (isListening) {
-      stopListening();
-    } else {
-      void startListening();
-    }
-  }, [isListening, startListening, stopListening]);
 
   const handleQuickSend = useCallback(() => {
+    unlockAudioPlayback();
     const text = quickDraft.trim();
     if (!text || sendingAi) return;
     setQuickDraft('');
@@ -842,20 +868,6 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
     }, 1800);
   }, [colleagueLogs.length, employees, pushNotification, tasks]);
 
-  // Occasional subtle autonomous colleague pulse when office is active
-  useEffect(() => {
-    if (!settings.officeActive || employees.length < 2) return;
-    const timer = window.setInterval(() => {
-      if (isListeningRef.current) return;
-      const a = employees[Math.floor(Math.random() * employees.length)];
-      const others = employees.filter((e) => e.id !== a.id);
-      const b = others[Math.floor(Math.random() * others.length)];
-      if (a && b) {
-        setColleaguePair({ fromId: a.id, toId: b.id, at: Date.now() });
-      }
-    }, 28000);
-    return () => window.clearInterval(timer);
-  }, [employees, settings.officeActive]);
 
   const handleToggleFullscreen = useCallback(async () => {
     try {
@@ -873,13 +885,9 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
     (dock: DockSection) => {
       setActiveDock(dock);
       setNotificationsOpen(false);
-      if (dock === 'mic') {
-        if (!voicePopupOpen) {
-          setVoicePopupOpen(true);
-          if (!activeEmployeeId && employees[0]) setActiveEmployeeId(employees[0].id);
-        } else {
-          handleToggleMic();
-        }
+      if (dock === 'chat') {
+        setVoicePopupOpen(true);
+        if (!activeEmployeeId && employees[0]) setActiveEmployeeId(employees[0].id);
       } else if (dock === 'history') {
         setHistoryOpen(true);
       } else if (dock === 'tasks') {
@@ -890,7 +898,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         setSettingsOpen(true);
       }
     },
-    [activeEmployeeId, employees, handleToggleMic, voicePopupOpen]
+    [activeEmployeeId, employees]
   );
 
   const handleActivityChange = useCallback((empId: string, activity: EmployeeActivity) => {
@@ -913,11 +921,12 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
           employees={employees}
           activeEmployeeId={voicePopupOpen ? activeEmployeeId : null}
           employeePostures={employeePostures}
-          isListening={isListening}
+          isListening={false}
           isSpeaking={isSpeaking}
           speakingLevel={speakingLevel}
           officeActive={settings.officeActive}
           fpsTarget={settings.fpsTarget}
+          lowQuality={settings.lowQuality}
           resetCameraSignal={resetCameraSignal}
           colleaguePair={colleaguePair}
           onSelectEmployee={(id) => callEmployee(id, true, false)}
@@ -929,7 +938,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
           employees={employees}
           activeEmployeeId={activeEmployeeId}
           focusedView={focusedView}
-          isListening={isListening}
+          isListening={false}
           isSpeaking={isSpeaking}
           speakingLevel={speakingLevel}
           officeActive={settings.officeActive}
@@ -946,6 +955,57 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         aria-hidden="true"
       />
 
+      {/* Explicit Gemini TTS Error Banner (no silent fallback, no Turkish TTS) */}
+      {ttsError ? (
+        <div
+          role="alert"
+          className="absolute top-16 left-1/2 z-[60] flex w-[min(92vw,620px)] -translate-x-1/2 items-start gap-3 rounded-2xl border border-rose-400/50 bg-[#1a0b14]/95 px-4 py-3 text-rose-50 shadow-[0_14px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl"
+        >
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-semibold text-rose-100">{ttsError.title}</p>
+              {typeof ttsError.status === 'number' && ttsError.status > 0 ? (
+                <span className="rounded-md bg-rose-500/25 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-200 ring-1 ring-rose-400/40">
+                  HTTP {ttsError.status}
+                </span>
+              ) : null}
+            </div>
+            {ttsError.apiMessage ? (
+              <p className="break-words font-mono text-[11.5px] leading-relaxed text-rose-200/85">
+                {ttsError.apiMessage}
+              </p>
+            ) : null}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {lastTtsRef.current ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const last = lastTtsRef.current;
+                  if (last) {
+                    unlockAudioPlayback();
+                    void speakForEmployee(last.employee, last.text);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-500/25 px-2.5 py-1.5 text-xs font-semibold text-rose-100 ring-1 ring-rose-400/35 hover:bg-rose-500/40"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Qayta</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setTtsError(null)}
+              aria-label="Xatolikni yopish"
+              className="rounded-lg p-1.5 text-rose-300 hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* 1:1 Dark Glassmorphism HUD Overlay */}
       <VirtualOfficeHUD
         now={now}
@@ -958,7 +1018,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         unreadNotifications={unreadNotifications}
         settings={settings}
         isFullscreen={isFullscreen}
-        isListening={isListening}
+        isListening={false}
         isSpeaking={isSpeaking}
         voicePopupOpen={voicePopupOpen}
         voiceHeadline={voiceHeadline}
@@ -987,10 +1047,8 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         onToggleFullscreen={() => {
           void handleToggleFullscreen();
         }}
-        onToggleMic={handleToggleMic}
         onCloseVoicePopup={() => {
           stopSpeaking();
-          stopListening();
           setVoicePopupOpen(false);
           setFocusedView(false);
         }}
@@ -1029,7 +1087,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         }}
         onClose={() => {
           setHistoryOpen(false);
-          setActiveDock('mic');
+          setActiveDock('chat');
         }}
       />
 
@@ -1042,7 +1100,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         onDeleteTask={handleDeleteTask}
         onClose={() => {
           setTasksOpen(false);
-          setActiveDock('mic');
+          setActiveDock('chat');
         }}
       />
 
@@ -1068,7 +1126,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         onCallEmployee={(id) => callEmployee(id, true)}
         onClose={() => {
           setAgentsAdminOpen(false);
-          setActiveDock('mic');
+          setActiveDock('chat');
         }}
       />
 
@@ -1079,7 +1137,7 @@ export function AgentChatView({ onNotify }: AgentChatViewProps) {
         onResetCamera={() => setResetCameraSignal((n) => n + 1)}
         onClose={() => {
           setSettingsOpen(false);
-          setActiveDock('mic');
+          setActiveDock('chat');
         }}
       />
 

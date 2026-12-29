@@ -23,7 +23,7 @@ export const APP_DOMAINS = [
 export const API_BASE_PATH = '/api';
 
 export const OMNIROUTE_DEFAULTS = {
-  url: 'http://localhost:20128',
+  url: '',
   model: 'smart-coder',
 };
 
@@ -134,11 +134,33 @@ export function resolveApiUrl(endpoint, rawBase = '') {
  * read exclusively from `process.env`.
  */
 export function getServerConfig() {
-  const envUser = readServerEnv('SQL_USER');
+  const envUser = readServerEnv('SQL_USER') || readServerEnv('DB_USER');
   const resolvedUser =
     envUser && !PLACEHOLDER_DB_USERS.has(envUser) ? envUser : DB_DEFAULTS.user;
 
-  const envPortRaw = Number(readServerEnv('SQL_PORT') || DB_DEFAULTS.port);
+  const rawDbUrlInput = (
+    readServerEnv('DB_URL') || readServerEnv('DATABASE_URL')
+  ).replace(/^jdbc:/i, '');
+
+  let parsedUrlHost = '';
+  let parsedUrlPort = 0;
+  let parsedUrlDb = '';
+  let parsedUrlSsl = '';
+  if (rawDbUrlInput) {
+    try {
+      const parsed = new URL(rawDbUrlInput);
+      parsedUrlHost = parsed.hostname || '';
+      parsedUrlPort = parsed.port ? Number(parsed.port) : 0;
+      parsedUrlDb = (parsed.pathname || '').replace(/^\/+/, '');
+      parsedUrlSsl = parsed.searchParams.get('sslmode') || '';
+    } catch {
+      // Leave discrete defaults if URL is malformed
+    }
+  }
+
+  const envPortRaw = Number(
+    readServerEnv('SQL_PORT') || parsedUrlPort || DB_DEFAULTS.port
+  );
   const resolvedPort =
     Number.isFinite(envPortRaw) && envPortRaw > 0 && envPortRaw <= 65535
       ? envPortRaw
@@ -153,7 +175,7 @@ export function getServerConfig() {
 
   const sqlPassword =
     typeof process !== 'undefined' && process?.env
-      ? process.env.SQL_PASSWORD || ''
+      ? process.env.SQL_PASSWORD || process.env.DB_PASSWORD || ''
       : '';
   const sqlAdminPassword =
     typeof process !== 'undefined' && process?.env
@@ -167,15 +189,15 @@ export function getServerConfig() {
       publishableKey: readServerEnv('SUPABASE_PUBLISHABLE_KEY') || SUPABASE_PUBLISHABLE_KEY,
     },
     db: {
-      host: readServerEnv('SQL_HOST') || DB_DEFAULTS.host,
+      host: readServerEnv('SQL_HOST') || parsedUrlHost || DB_DEFAULTS.host,
       port: resolvedPort,
-      database: readServerEnv('SQL_DB_NAME') || DB_DEFAULTS.database,
+      database: readServerEnv('SQL_DB_NAME') || parsedUrlDb || DB_DEFAULTS.database,
       user: resolvedUser,
       adminUser: readServerEnv('SQL_ADMIN_USER'),
       password: sqlPassword || sqlAdminPassword,
       adminPassword: sqlAdminPassword,
-      ssl: readServerEnv('SQL_SSL') || DB_DEFAULTS.ssl,
-      databaseUrl: readServerEnv('DATABASE_URL'),
+      ssl: readServerEnv('SQL_SSL') || parsedUrlSsl || DB_DEFAULTS.ssl,
+      databaseUrl: rawDbUrlInput,
     },
     app: {
       productionDomain: PRODUCTION_DOMAIN,
@@ -196,6 +218,9 @@ export function getServerConfig() {
       telegramSession: readServerEnv('TELEGRAM_SESSION'),
       pexelsApiKey: readServerEnv('PEXELS_API_KEY'),
       secretsEncryptionKey: readServerEnv('SECRETS_ENCRYPTION_KEY'),
+    },
+    admin: {
+      apiToken: readServerEnv('ADMIN_API_TOKEN'),
     },
   };
 }

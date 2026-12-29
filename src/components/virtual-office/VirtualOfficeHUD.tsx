@@ -15,14 +15,14 @@ import {
   History,
   Maximize2,
   Megaphone,
-  Mic,
-  MicOff,
+  MessageSquare,
   Minimize2,
   Monitor,
   Send,
   Settings,
   Sun,
   Users,
+  Volume2,
   X,
 } from 'lucide-react';
 import type {
@@ -34,7 +34,7 @@ import type {
 } from './types';
 import { formatOfficeDate, formatOfficeTime } from './types';
 
-export type DockSection = 'mic' | 'history' | 'tasks' | 'agents' | 'settings';
+export type DockSection = 'chat' | 'history' | 'tasks' | 'agents' | 'settings';
 
 export interface WeatherInfo {
   tempC: number | null;
@@ -72,7 +72,6 @@ export interface VirtualOfficeHUDProps {
   onToggleNotifications: () => void;
   onOpenSettings: () => void;
   onToggleFullscreen: () => void;
-  onToggleMic: () => void;
   onCloseVoicePopup: () => void;
   onSelectDock: (dock: DockSection) => void;
 }
@@ -168,8 +167,8 @@ function statusPillInfo(
     };
   }
   return {
-    label: emp.statusLabel || 'Ofisda ishlamoqda',
-    cls: 'bg-blue-600/70 text-blue-50',
+    label: emp.statusLabel || 'Passiv (ofisda)',
+    cls: 'bg-slate-600/70 text-slate-200',
   };
 }
 
@@ -205,7 +204,6 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
   onToggleNotifications,
   onOpenSettings,
   onToggleFullscreen,
-  onToggleMic,
   onCloseVoicePopup,
   onSelectDock,
 }) => {
@@ -501,37 +499,33 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
               </button>
             </div>
 
-            {/* Large Glowing Mic Button + "Labbay, xo'jayin!" Headline */}
-            <div className="flex items-center gap-3.5">
-              <button
-                type="button"
-                onClick={onToggleMic}
-                aria-label={isListening ? 'Mikrofonni to‘xtatish' : 'Mikrofonni yoqish'}
-                className={`relative flex h-16 w-16 shrink-0 items-center justify-center rounded-full border-2 border-sky-200/80 text-white transition active:scale-95 ${
-                  isListening
-                    ? 'bg-gradient-to-br from-cyan-400 via-blue-500 to-indigo-600 shadow-[0_0_34px_rgba(56,189,248,0.95),0_0_64px_-4px_rgba(59,130,246,0.75)]'
-                    : 'bg-gradient-to-br from-sky-400 via-blue-500 to-blue-700 shadow-[0_0_26px_rgba(59,130,246,0.85)]'
+            {/* Agent status header + message text (text-only chat, no STT/mic) */}
+            <div className="flex items-center gap-3">
+              <div
+                className={`relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full border text-white ${
+                  isSpeaking
+                    ? 'border-sky-300/80 bg-gradient-to-br from-sky-400 to-blue-600 shadow-[0_0_24px_rgba(56,189,248,0.75)]'
+                    : 'border-white/20 bg-blue-500/25'
                 }`}
               >
-                <span className="pointer-events-none absolute -inset-2 rounded-full border border-sky-300/40" />
-                {isListening ? (
-                  <Mic className="h-7 w-7 animate-pulse" />
+                {isSpeaking ? (
+                  <Volume2 className="h-5 w-5 animate-pulse" />
                 ) : (
-                  <MicOff className="h-6 w-6 opacity-90" />
+                  <MessageSquare className="h-5 w-5 text-sky-200" />
                 )}
-              </button>
+              </div>
 
               <div className="min-w-0 flex-1">
-                <p className="font-display text-[20px] font-bold leading-snug text-white sm:text-[22px]">
+                <p className="font-display text-[17px] font-bold leading-snug text-white">
                   {voiceHeadline}
                 </p>
-                <p className="line-clamp-2 text-[12.5px] text-slate-200/85">
-                  {voiceSubtitle}
+                <p className="line-clamp-3 text-[12.5px] text-slate-200/85">
+                  {voiceSubtitle || `${activeEmp.name} bilan matnli chat`}
                 </p>
               </div>
             </div>
 
-            {/* Compact direct command input so users can also type even without microphone */}
+            {/* Direct text chat composer */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -543,16 +537,20 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
                 type="text"
                 value={quickDraft}
                 onChange={(e) => onQuickDraftChange(e.target.value)}
-                placeholder={`${activeEmp.name}ga buyruq yozing...`}
-                className="h-8 flex-1 rounded-xl border border-white/15 bg-black/25 px-3 text-[12px] text-white placeholder:text-slate-400 focus:border-blue-400/70 focus:outline-none"
+                placeholder={
+                  activeEmp.telegramActive
+                    ? `${activeEmp.name}ga xabar yozing...`
+                    : `${activeEmp.name} passiv (ofisda) — Javlonga yozing`
+                }
+                className="h-9 flex-1 rounded-xl border border-white/15 bg-black/30 px-3 text-[12.5px] text-white placeholder:text-slate-400 focus:border-blue-400/70 focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={sendingAi || !quickDraft.trim()}
                 aria-label="Yuborish"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-blue-500 text-white transition hover:bg-blue-400 disabled:opacity-45"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-500 text-white transition hover:bg-blue-400 disabled:opacity-45"
               >
-                <Send className="h-3.5 w-3.5" />
+                <Send className="h-4 w-4" />
               </button>
             </form>
           </div>
@@ -596,7 +594,7 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
             className={`pointer-events-auto mx-auto flex items-center gap-1 rounded-[24px] px-2.5 py-2 sm:mx-0 sm:gap-2 sm:px-3.5 ${glassCard}`}
           >
             {[
-              { id: 'mic' as DockSection, label: 'Mikrofon', icon: Mic, onClick: () => onSelectDock('mic') },
+              { id: 'chat' as DockSection, label: 'Chat', icon: MessageSquare, onClick: () => onSelectDock('chat') },
               { id: 'history' as DockSection, label: 'Suhbat tarixi', icon: History, onClick: () => onSelectDock('history') },
               { id: 'tasks' as DockSection, label: 'Topshiriq', icon: ClipboardCheck, onClick: () => onSelectDock('tasks') },
               { id: 'agents' as DockSection, label: 'Agentlar', icon: Users, onClick: () => onSelectDock('agents') },
@@ -604,8 +602,8 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
             ].map((item) => {
               const Icon = item.icon;
               const isActive =
-                item.id === 'mic'
-                  ? activeDock === 'mic' || isListening || voicePopupOpen
+                item.id === 'chat'
+                  ? activeDock === 'chat' || voicePopupOpen
                   : activeDock === item.id;
               return (
                 <button

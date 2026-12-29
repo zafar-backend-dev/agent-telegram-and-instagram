@@ -37,6 +37,8 @@ export interface DbProbeResult {
 export const MANAGED_TABLES = [
   'users',
   'agent_settings',
+  'ai_settings',
+  'user_integrations',
   'gemini_api_keys',
   'dashboard_configs',
   'reaction_rules',
@@ -113,8 +115,8 @@ function readActiveConfigFromEnv(): {
   const isServerless = Boolean(
     process.env['VERCEL'] || process.env['AWS_LAMBDA_FUNCTION_NAME']
   );
-  const poolMax = isServerless ? 3 : 10;
-  const idleTimeoutMillis = isServerless ? 10000 : 30000;
+  const poolMax = isServerless ? 2 : 5;
+  const idleTimeoutMillis = isServerless ? 10000 : 15000;
   const preferStructured = Boolean(rawSqlHost && rawSqlDbName && rawSqlUser && rawSqlPassword);
 
   const poolConfig: PoolConfig =
@@ -325,7 +327,7 @@ export async function ensureDatabaseSchemaOnPool(pool: Pool): Promise<void> {
     `CREATE TABLE IF NOT EXISTS "public"."agent_settings" (
       "id" serial PRIMARY KEY NOT NULL,
       "user_id" integer NOT NULL UNIQUE REFERENCES "public"."users"("id") ON DELETE cascade,
-      "ai_provider_mode" text DEFAULT 'auto' NOT NULL,
+      "ai_provider_mode" text DEFAULT 'gemini_pool' NOT NULL,
       "omni_route_url" text DEFAULT '' NOT NULL,
       "omni_route_model" text DEFAULT 'smart-coder' NOT NULL,
       "omni_route_api_key_enc" text DEFAULT '' NOT NULL,
@@ -342,6 +344,32 @@ export async function ensureDatabaseSchemaOnPool(pool: Pool): Promise<void> {
       "pexels_api_key_mask" text DEFAULT '' NOT NULL,
       "updated_at" timestamp DEFAULT now() NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS "public"."ai_settings" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" text UNIQUE NOT NULL,
+      "provider_mode" text DEFAULT 'gemini_pool' NOT NULL,
+      "omni_route_url" text DEFAULT '' NOT NULL,
+      "omni_route_api_key" text DEFAULT '' NOT NULL,
+      "omni_route_api_key_mask" text DEFAULT '' NOT NULL,
+      "omni_route_model" text DEFAULT 'smart-coder' NOT NULL,
+      "gemini_model" text DEFAULT 'gemini-helium' NOT NULL,
+      "gemini_api_keys" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "telegram_session" jsonb DEFAULT '{}'::jsonb NOT NULL,
+      "updated_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `ALTER TABLE "public"."ai_settings" ADD COLUMN IF NOT EXISTS "omni_route_api_key_mask" text DEFAULT '' NOT NULL`,
+    `ALTER TABLE "public"."ai_settings" ADD COLUMN IF NOT EXISTS "gemini_model" text DEFAULT 'gemini-helium' NOT NULL`,
+    `ALTER TABLE "public"."ai_settings" ADD COLUMN IF NOT EXISTS "tts_config" jsonb DEFAULT '{}'::jsonb NOT NULL`,
+    `CREATE TABLE IF NOT EXISTS "public"."user_integrations" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "user_id" text NOT NULL,
+      "platform" text NOT NULL,
+      "credentials_encrypted" text DEFAULT '' NOT NULL,
+      "status" text DEFAULT 'disconnected' NOT NULL,
+      "meta_json" jsonb DEFAULT '{}'::jsonb NOT NULL,
+      "updated_at" timestamptz DEFAULT now() NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "user_integrations_user_platform_idx" ON "public"."user_integrations" ("user_id", "platform")`,
     `CREATE TABLE IF NOT EXISTS "public"."gemini_api_keys" (
       "id" serial PRIMARY KEY NOT NULL,
       "user_id" integer NOT NULL REFERENCES "public"."users"("id") ON DELETE cascade,

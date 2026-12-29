@@ -83,10 +83,10 @@ export function validateOmniRouteUrlClient(
     if (!allowLocal || !isLoopback) {
       return allowLocal
         ? 'HTTP faqat localhost / 127.0.0.1 / [::1] uchun ruxsat etiladi. Tashqi manzillar uchun https:// ishlating.'
-        : 'Faqat https:// manzilini kiriting.';
+        : 'Bulutli server uchun https:// manzil kerak (mahalliy OmniRoute uchun ngrok / Cloudflare Tunnel ishlating yoki Gemini Pool ni tanlang).';
     }
   } else if (parsed.protocol !== 'https:') {
-    return 'Faqat https:// manzil kiriting.';
+    return 'Faqat https:// manzil kiriting (mahalliy server uchun ngrok / Cloudflare Tunnel).';
   }
   const isBlockedPrivate =
     host === '0.0.0.0' ||
@@ -138,7 +138,7 @@ export async function fetchCurrentUser(): Promise<{
 // --- Protected Config & Data API ---
 
 export const EMPTY_SERVER_CONFIG: PublicServerConfig = {
-  aiProviderMode: 'auto',
+  aiProviderMode: 'gemini_pool',
   omniRouteUrl: '',
   omniRouteModel: OMNIROUTE_DEFAULTS.model,
   omniRouteApiKeyMask: '',
@@ -522,6 +522,7 @@ export async function sendAgentChatMessage(payload: {
   };
 }): Promise<{
   ok: boolean;
+  status?: number;
   message?: string;
   agentId?: import('../types').AgentPersonaId;
   skippedAttempts?: import('../types').AgentSkippedAttempt[];
@@ -539,6 +540,7 @@ export async function sendAgentChatMessage(payload: {
     if (!res.ok || data?.ok === false) {
       return {
         ok: false,
+        status: res.status,
         message: data?.message || 'Agent javob bera olmadi.',
         agentId: data?.agentId,
         skippedAttempts: Array.isArray(data?.skippedAttempts) ? data.skippedAttempts : [],
@@ -546,9 +548,9 @@ export async function sendAgentChatMessage(payload: {
         snapshot: data?.snapshot,
       };
     }
-    return { ok: true, data: data?.data };
+    return { ok: true, status: res.status, data: data?.data };
   } catch {
-    return { ok: false, message: 'Serverga ulanib bo‘lmadi.' };
+    return { ok: false, status: 0, message: 'Serverga ulanib bo‘lmadi.' };
   }
 }
 
@@ -618,7 +620,7 @@ export async function streamAgentChatMessage(
     onError?: (message: string) => void;
   },
   signal?: AbortSignal
-): Promise<{ ok: boolean; reply: string; message?: string }> {
+): Promise<{ ok: boolean; status?: number; reply: string; message?: string }> {
   let accumulated = '';
   try {
     const res = await apiFetch('/api/agent-chat/stream', {
@@ -636,7 +638,7 @@ export async function streamAgentChatMessage(
         // Ignore
       }
       callbacks.onError?.(msg);
-      return { ok: false, reply: '', message: msg };
+      return { ok: false, status: res.status, reply: '', message: msg };
     }
 
     let finalError = '';
@@ -663,16 +665,16 @@ export async function streamAgentChatMessage(
     );
 
     if (finalError && !accumulated.trim()) {
-      return { ok: false, reply: '', message: finalError };
+      return { ok: false, status: 502, reply: '', message: finalError };
     }
-    return { ok: true, reply: accumulated.trim() };
+    return { ok: true, status: res.status, reply: accumulated.trim() };
   } catch (err) {
     if ((err as { name?: string })?.name === 'AbortError') {
-      return { ok: Boolean(accumulated.trim()), reply: accumulated.trim() };
+      return { ok: Boolean(accumulated.trim()), status: 0, reply: accumulated.trim() };
     }
     const msg = 'Serverga ulanib bo‘lmadi.';
     callbacks.onError?.(msg);
-    return { ok: false, reply: accumulated.trim(), message: msg };
+    return { ok: false, status: 0, reply: accumulated.trim(), message: msg };
   }
 }
 
@@ -684,10 +686,10 @@ export async function streamAgentSpeechPcm(
   },
   callbacks: {
     onPcmChunk: (base64Pcm: string, sampleRate: number) => void;
-    onError?: (message: string) => void;
+    onError?: (message: string, status?: number) => void;
   },
   signal?: AbortSignal
-): Promise<{ ok: boolean; chunksReceived: number; message?: string }> {
+): Promise<{ ok: boolean; chunksReceived: number; status?: number; message?: string }> {
   let chunksReceived = 0;
   try {
     const res = await apiFetch('/api/agent-chat/tts/live', {
@@ -704,11 +706,12 @@ export async function streamAgentSpeechPcm(
       } catch {
         // Ignore
       }
-      callbacks.onError?.(msg);
-      return { ok: false, chunksReceived: 0, message: msg };
+      callbacks.onError?.(msg, res.status);
+      return { ok: false, chunksReceived: 0, status: res.status, message: msg };
     }
 
     let errMsg = '';
+    let errStatus: number | undefined;
     await consumeSseStream(
       res,
       (event, data) => {
@@ -718,23 +721,29 @@ export async function streamAgentSpeechPcm(
           callbacks.onPcmChunk(data.data, sr);
         } else if (event === 'error') {
           errMsg = typeof data.message === 'string' ? data.message : 'TTS oqim xatoligi.';
-          callbacks.onError?.(errMsg);
+          errStatus = typeof data.status === 'number' ? data.status : 502;
+          callbacks.onError?.(errMsg, errStatus);
         }
       },
       signal
     );
 
     if (chunksReceived === 0) {
-      return { ok: false, chunksReceived: 0, message: errMsg || 'Bo‘sh audio oqim.' };
+      return {
+        ok: false,
+        chunksReceived: 0,
+        status: errStatus ?? 502,
+        message: errMsg || 'Audio yaratilmadi — model javob qaytarmadi.',
+      };
     }
     return { ok: true, chunksReceived };
   } catch (err) {
     if ((err as { name?: string })?.name === 'AbortError') {
-      return { ok: chunksReceived > 0, chunksReceived };
+      return { ok: chunksReceived > 0, chunksReceived, status: 499 };
     }
-    const msg = 'Live TTS serveriga ulanib bo‘lmadi.';
-    callbacks.onError?.(msg);
-    return { ok: false, chunksReceived, message: msg };
+    const msg = 'Tarmoq xatosi — internet aloqasini tekshiring.';
+    callbacks.onError?.(msg, 0);
+    return { ok: false, chunksReceived, status: 0, message: msg };
   }
 }
 
@@ -875,6 +884,7 @@ export async function synthesizeAgentSpeech(
   signal?: AbortSignal
 ): Promise<{
   ok: boolean;
+  status?: number;
   code?: string;
   retryable?: boolean;
   message?: string;
@@ -887,21 +897,27 @@ export async function synthesizeAgentSpeech(
       body: JSON.stringify(payload),
       signal,
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok || data?.ok === false) {
       return {
         ok: false,
+        status: res.status,
         code: data?.code,
         retryable: Boolean(data?.retryable),
         message: data?.message || 'O‘zbekcha ovoz yaratib bo‘lmadi.',
       };
     }
-    return { ok: true, data: data?.data };
+    return { ok: true, status: res.status, data: data?.data };
   } catch (err) {
     if ((err as Error)?.name === 'AbortError') {
-      return { ok: false, message: 'Bekor qilindi.' };
+      return { ok: false, status: 499, message: 'Bekor qilindi.' };
     }
-    return { ok: false, retryable: true, message: 'Ovoz serveriga ulanib bo‘lmadi.' };
+    return {
+      ok: false,
+      status: 0,
+      retryable: true,
+      message: 'Tarmoq xatosi — internet aloqasini tekshiring.',
+    };
   }
 }
 
@@ -1044,6 +1060,59 @@ export async function initDatabaseSchema(): Promise<{
       return { ok: false, message: data?.message || 'Jadvallarni yaratib bo‘lmadi.' };
     }
     return { ok: true, message: data?.message, data: data?.data };
+  } catch {
+    return { ok: false, message: 'Serverga ulanib bo‘lmadi.' };
+  }
+}
+
+export async function fetchUserIntegrations(): Promise<{
+  ok: boolean;
+  message?: string;
+  integrations?: import('../types').UserIntegrationsMap;
+}> {
+  try {
+    const res = await apiFetch('/api/user-integrations/me', { method: 'GET' });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      integrations?: import('../types').UserIntegrationsMap;
+    };
+    if (!res.ok || data.ok === false) {
+      return { ok: false, message: data.message || 'Ulanishlarni yuklab bo‘lmadi.' };
+    }
+    return { ok: true, integrations: data.integrations };
+  } catch {
+    return { ok: false, message: 'Serverga ulanib bo‘lmadi.' };
+  }
+}
+
+export async function saveUserTelegramIntegration(payload: {
+  action?: 'connect' | 'disconnect' | 'start' | 'stop';
+  mode?: 'bot_token' | 'session';
+  botToken?: string;
+  sessionString?: string;
+  apiId?: string;
+  apiHash?: string;
+}): Promise<{
+  ok: boolean;
+  message?: string;
+  integrations?: import('../types').UserIntegrationsMap;
+}> {
+  try {
+    const res = await apiFetch('/api/user-integrations/me', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform: 'telegram', ...payload }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      integrations?: import('../types').UserIntegrationsMap;
+    };
+    if (!res.ok || data.ok === false) {
+      return { ok: false, message: data.message || 'Telegram sozlamalarini saqlab bo‘lmadi.' };
+    }
+    return { ok: true, message: data.message, integrations: data.integrations };
   } catch {
     return { ok: false, message: 'Serverga ulanib bo‘lmadi.' };
   }

@@ -24,7 +24,7 @@ const VOICE_OPTIONS: Array<{
   { id: 'Charon', label: 'Charon', desc: 'Bosiq, yetakchi erkak ovozi (Commander)' },
   { id: 'Kore', label: 'Kore', desc: 'Aniq, ravon ayol ovozi (Analyst)' },
   { id: 'Puck', label: 'Puck', desc: 'Jonli, samimiy erkak ovozi (Scout)' },
-  { id: 'Zephyr', label: 'Zephyr', desc: 'Sokin, ishonchli ayol ovozi (Sentinel)' },
+  { id: 'Zephyr', label: 'Zephyr', desc: '20 yoshli yengil, jonli ayol ovozi (Madina)' },
   { id: 'Fenrir', label: 'Fenrir', desc: 'Chuqur, barqaror erkak ovozi' },
 ];
 

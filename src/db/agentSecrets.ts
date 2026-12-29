@@ -19,6 +19,7 @@ import {
   telegramGroups,
   users,
 } from './schema.ts';
+import { readGlobalAiSettings } from './globalSettings.ts';
 import { decryptSecret, encryptSecret, maskSecret } from '../server/crypto.ts';
 import { normalizeOmniRouteModel } from '../server/urlSafety.ts';
 import type {
@@ -72,7 +73,7 @@ export async function ensureAgentSettingsRow(userId: number) {
     .insert(agentSettings)
     .values({
       userId,
-      aiProviderMode: 'auto',
+      aiProviderMode: 'gemini_pool',
       omniRouteUrl: omni.url,
       omniRouteModel: normalizeOmniRouteModel(omni.model),
       geminiModel: 'gemini-helium',
@@ -93,23 +94,20 @@ export async function getDecryptedSecretsForUser(
   uid: string
 ): Promise<DecryptedAgentSecrets> {
   const s = await ensureAgentSettingsRow(userId);
+  const globalAi = await readGlobalAiSettings();
   const cfg = getServerConfig();
+
   const rawApiId = decryptSecret(s.telegramApiIdEnc) || cfg.keys.telegramApiId;
   const parsedApiId = /^\d+$/.test(rawApiId) ? Number(rawApiId) : null;
-
-  const mode: AiProviderMode =
-    s.aiProviderMode === 'omniroute' || s.aiProviderMode === 'gemini_pool'
-      ? s.aiProviderMode
-      : 'auto';
 
   return {
     userId,
     uid,
-    aiProviderMode: mode,
-    omniRouteUrl: (s.omniRouteUrl || cfg.omniRoute.url).trim(),
-    omniRouteModel: normalizeOmniRouteModel(s.omniRouteModel || cfg.omniRoute.model),
-    omniRouteApiKey: decryptSecret(s.omniRouteApiKeyEnc) || cfg.keys.omniRouteApiKey,
-    geminiModel: (s.geminiModel || 'gemini-helium').trim(),
+    aiProviderMode: globalAi.providerMode,
+    omniRouteUrl: globalAi.omniRouteUrl,
+    omniRouteModel: normalizeOmniRouteModel(globalAi.omniRouteModel),
+    omniRouteApiKey: globalAi.omniRouteApiKey,
+    geminiModel: globalAi.geminiModel || 'gemini-helium',
     telegramApiId: parsedApiId,
     telegramApiHash: decryptSecret(s.telegramApiHashEnc) || cfg.keys.telegramApiHash,
     telegramSession: decryptSecret(s.telegramSessionEnc) || cfg.keys.telegramSession,
@@ -596,29 +594,21 @@ export async function buildEnhancedPublicConfig(
   runtimeOnline: boolean
 ): Promise<PublicServerConfig> {
   const s = await ensureAgentSettingsRow(userId);
-  const keys = await listGeminiKeysPublic(userId);
-  const activeCount = keys.filter((k) => k.enabled && k.status === 'active').length;
-
   const cfg = getServerConfig();
+
   const hasApiId = Boolean(s.telegramApiIdEnc) || Boolean(cfg.keys.telegramApiId);
   const hasApiHash = Boolean(s.telegramApiHashEnc) || Boolean(cfg.keys.telegramApiHash);
   const hasSession = Boolean(s.telegramSessionEnc) || Boolean(cfg.keys.telegramSession);
-  const hasOmniKey = Boolean(s.omniRouteApiKeyEnc) || Boolean(cfg.keys.omniRouteApiKey);
-  const hasPexelsKey = Boolean(s.pexelsApiKeyEnc) || Boolean(cfg.keys.pexelsApiKey);
 
-  const aiProviderMode: AiProviderMode =
-    s.aiProviderMode === 'omniroute' || s.aiProviderMode === 'gemini_pool'
-      ? s.aiProviderMode
-      : 'auto';
-
+  // Never expose global admin keys, URLs, key masks, models, or key counts to user panel network responses.
   return {
-    aiProviderMode,
-    omniRouteUrl: s.omniRouteUrl || cfg.omniRoute.url,
-    omniRouteModel: normalizeOmniRouteModel(s.omniRouteModel || cfg.omniRoute.model),
-    omniRouteApiKeyMask: s.omniRouteApiKeyMask || (hasOmniKey ? 'env••••' : ''),
-    geminiModel: s.geminiModel || 'gemini-helium',
-    geminiKeysCount: keys.length,
-    geminiActiveKeysCount: activeCount,
+    aiProviderMode: 'gemini_pool',
+    omniRouteUrl: '',
+    omniRouteModel: '',
+    omniRouteApiKeyMask: '',
+    geminiModel: '',
+    geminiKeysCount: 0,
+    geminiActiveKeysCount: 0,
     telegramApiIdConfigured: hasApiId,
     telegramApiHashConfigured: hasApiHash,
     telegramSessionConfigured: hasSession,
@@ -627,9 +617,9 @@ export async function buildEnhancedPublicConfig(
     telegramPhoneMasked: s.telegramPhoneMasked || '',
     telegramAccountName: s.telegramAccountName || '',
     telegramUsername: s.telegramUsername || '',
-    omniRouteApiKeyConfigured: hasOmniKey,
-    pexelsApiKeyConfigured: hasPexelsKey,
-    pexelsApiKeyMask: s.pexelsApiKeyMask || (hasPexelsKey ? 'env••••' : ''),
+    omniRouteApiKeyConfigured: false,
+    pexelsApiKeyConfigured: false,
+    pexelsApiKeyMask: '',
     connectedMode: 'cloudsql',
   };
 }

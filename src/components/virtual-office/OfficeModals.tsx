@@ -577,7 +577,7 @@ export function AgentsAdminModal({
                     <option value="Fenrir">Fenrir (Erkak — chuqur)</option>
                     <option value="Puck">Puck (Erkak — faol)</option>
                     <option value="Kore">Kore (Ayol — muloyim)</option>
-                    <option value="Zephyr">Zephyr (Ayol — aniq)</option>
+                    <option value="Zephyr">Zephyr (Ayol — 20 yoshli, yengil va jonli)</option>
                   </select>
                 </label>
                 <label className="text-xs text-slate-300">
@@ -736,9 +736,7 @@ export function SettingsModal({
                 onChange={(e) => onChange({ language: e.target.value as SupportedLang })}
                 className="mt-1.5 h-10 w-full rounded-xl border border-white/15 bg-[#0a1228] px-3 text-sm text-white focus:border-blue-400 focus:outline-none"
               >
-                <option value="uz">O‘zbek (Lotin)</option>
-                <option value="tr">Türkçe</option>
-                <option value="ru">Русский</option>
+                <option value="uz">O‘zbek (Lotin, uz-UZ)</option>
                 <option value="en">English</option>
               </select>
             </label>
@@ -752,20 +750,6 @@ export function SettingsModal({
                 placeholder="Toshkent"
                 className="mt-1.5 h-10 w-full rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-white focus:border-blue-400 focus:outline-none"
               />
-            </label>
-
-            <label className="block text-xs text-slate-300">
-              Ovoz tizimi (TTS)
-              <select
-                value={settings.ttsEngine}
-                onChange={(e) =>
-                  onChange({ ttsEngine: e.target.value as OfficeSettings['ttsEngine'] })
-                }
-                className="mt-1.5 h-10 w-full rounded-xl border border-white/15 bg-[#0a1228] px-3 text-sm text-white focus:border-blue-400 focus:outline-none"
-              >
-                <option value="auto">Avto (Sof o‘zbekcha Neural TTS)</option>
-                <option value="browser">Brauzer ovozi (faqat o‘zbekcha mavjud bo‘lsa)</option>
-              </select>
             </label>
 
             <label className="block text-xs text-slate-300 sm:col-span-2">
@@ -793,17 +777,41 @@ export function SettingsModal({
                 }
                 className="mt-1.5 h-10 w-full rounded-xl border border-white/15 bg-[#0a1228] px-3 text-sm text-white focus:border-blue-400 focus:outline-none"
               >
-                <option value={30}>30 FPS (8 GB RAM uchun tavsiya)</option>
-                <option value={60}>60 FPS (Yuqori silliqlik)</option>
+                <option value={30}>30 FPS (Barqaror, tavsiya)</option>
+                <option value={60}>60 FPS (Kuchli qurilmalar uchun)</option>
               </select>
             </label>
           </div>
 
           <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.04] px-4 py-3">
             <div>
+              <p className="text-sm font-medium text-white">Past sifat rejimi (Low Quality)</p>
+              <p className="text-xs text-slate-400">
+                Telefon va past quvvatli qurilmalar uchun soyalar va reflekslarni o‘chirib tezlashtiradi
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.lowQuality}
+              onClick={() => onChange({ lowQuality: !settings.lowQuality })}
+              className={`relative h-6 w-11 rounded-full transition-colors ${
+                settings.lowQuality ? 'bg-blue-500' : 'bg-slate-600'
+              }`}
+            >
+              <span
+                className={`absolute top-1 h-4 w-4 rounded-full bg-white transition-transform ${
+                  settings.lowQuality ? 'left-6' : 'left-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.04] px-4 py-3">
+            <div>
               <p className="text-sm font-medium text-white">Javoblarni ovozli o‘qib berish</p>
               <p className="text-xs text-slate-400">
-                Xodim javob berganda avtomatik tabiiy ovoz bilan gapiradi
+                Agent javoblarini ovozli eshitishni yoqish yoki o‘chirish
               </p>
             </div>
             <button
@@ -934,7 +942,7 @@ export function AnalyticsModal({
           </div>
 
           {snapshot && (
-            <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
                 <p className="text-slate-400">Telegram xabarlar</p>
                 <p className="mt-1 font-display text-lg font-bold text-white tabular-nums">
@@ -945,12 +953,6 @@ export function AnalyticsModal({
                 <p className="text-slate-400">Faol guruhlar</p>
                 <p className="mt-1 font-display text-lg font-bold text-white tabular-nums">
                   {snapshot.activeGroups}/{snapshot.totalGroups}
-                </p>
-              </div>
-              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-                <p className="text-slate-400">AI kalitlar</p>
-                <p className="mt-1 font-display text-lg font-bold text-emerald-300 tabular-nums">
-                  {snapshot.activeKeysCount}/{snapshot.totalKeysCount}
                 </p>
               </div>
             </div>

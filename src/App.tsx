@@ -12,37 +12,19 @@ import { useAuth } from './context/AuthContext';
 import { LoginView } from './views/LoginView';
 import type {
   DashboardState,
-  LogEntry,
-  ProfileSettings,
-  AISettings,
-  ReactionSettings,
   GroupSettings,
   MentionRule,
   TelegramGroup,
-  PublicServerConfig,
-  ConversationRecord,
-  ReactionMemoryRecord,
 } from './types';
 import { INITIAL_STATE } from './data/defaults';
 import {
-  fetchServerConfig,
   fetchDashboardState,
   saveUiPrefs,
-  serverProxyRequest,
-  EMPTY_SERVER_CONFIG,
-  nowTimeString,
 } from './services/api';
 import { Sidebar, NAV_ITEMS } from './components/Sidebar';
 import { ToastStack, type ToastItem } from './components/ui/Controls';
-import { OverviewView } from './views/OverviewView';
-import { ProfileView } from './views/ProfileView';
-import { ReactionsView } from './views/ReactionsView';
-import { GroupsView } from './views/GroupsView';
-import { MemoryView } from './views/MemoryView';
-import { LogsView } from './views/LogsView';
-import { ReportView } from './views/ReportView';
 import { AgentChatView } from './views/AgentChatView';
-import { DatabaseView } from './views/DatabaseView';
+import { TasksView } from './views/TasksView';
 import { SettingsView } from './views/SettingsView';
 import { preloadAgentModels } from './components/virtual-office/gltfAssetLoader';
 
@@ -156,7 +138,7 @@ function AppLayout({
 
   const breadcrumbSegments = (() => {
     const parts = pathname.split('/').filter(Boolean);
-    if (parts.length === 0) return ['Bosh sahifa'];
+    if (parts.length === 0) return ['3D Ofis'];
     if (parts[0] === 'agent-chat') {
       const agentLabels: Record<string, string> = {
         javlon: 'Javlon',
@@ -169,36 +151,14 @@ function AppLayout({
         scout: 'Aziz',
       };
       const agentLabel = parts[1] ? agentLabels[parts[1]] : undefined;
-      return agentLabel ? ['AGENT Virtual Office', agentLabel] : ['AGENT Virtual Office'];
+      return agentLabel ? ['3D Ofis', agentLabel] : ['3D Ofis'];
     }
+    if (parts[0] === 'vazifalar') return ['Vazifalar'];
+    if (parts[0] === 'sozlamalar') return ['Sozlamalar'];
     const match = NAV_ITEMS.find(
       (i) => i.path !== '/' && pathname.startsWith(`/${i.path.split('/')[1]}`)
     );
-    const rootLabel = match ? match.label : 'Bosh sahifa';
-    if (parts.length === 1) return [rootLabel];
-    const subLabels: Record<string, string> = {
-      qoidalar: 'Qoidalar',
-      hodisalar: 'Hodisalar',
-      sozlamalar: 'Sozlamalar',
-      yangi: 'Yangi',
-      royxat: 'Ro‘yxat',
-      suhbatlar: 'Suhbat tarixi',
-      reaksiyalar: 'Reaksiyalar',
-      prompt: 'Prompt va parametrlar',
-      telegram: 'Telegram',
-      omniroute: 'AI va Kalitlar',
-      info: 'INFO',
-      success: 'SUCCESS',
-      warning: 'WARNING',
-      error: 'ERROR',
-      hisobot: 'Hisobot',
-      'agent-chat': 'Agent Chat',
-      database: 'Database',
-    };
-    const rest = parts
-      .slice(1)
-      .map((seg) => subLabels[seg.toLowerCase()] || decodeURIComponent(seg));
-    return [rootLabel, ...rest];
+    return [match ? match.label : '3D Ofis'];
   })();
 
   return (
@@ -242,8 +202,8 @@ function AppLayout({
               )}
             </button>
             <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 truncate text-sm text-slate-400">
-              <NavLink to="/" className="shrink-0 transition-colors hover:text-cyan-300">
-                Agent
+              <NavLink to="/agent-chat" className="shrink-0 transition-colors hover:text-cyan-300">
+                AGENT
               </NavLink>
               {breadcrumbSegments.map((seg, i) => (
                 <span key={`${seg}-${i}`} className="flex min-w-0 items-center gap-1.5">
@@ -313,8 +273,6 @@ function RequireAuth({ children }: { children: ReactElement }) {
 export default function App() {
   const { authenticated, user } = useAuth();
   const [state, setState] = useState<DashboardState>(INITIAL_STATE);
-  const [serverConfig, setServerConfig] =
-    useState<PublicServerConfig>(EMPTY_SERVER_CONFIG);
   const [hydratingDb, setHydratingDb] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
@@ -338,12 +296,6 @@ export default function App() {
       return next;
     });
   }, [authenticated]);
-  const [logStreaming, setLogStreaming] = useState(true);
-  const [syncingProfile, setSyncingProfile] = useState(false);
-  const [refreshingReactions, setRefreshingReactions] = useState(false);
-  const [syncingReactions, setSyncingReactions] = useState(false);
-  const [syncingGroups, setSyncingGroups] = useState(false);
-  const [refreshingMemory, setRefreshingMemory] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const hydratedFromServerRef = useRef(false);
 
@@ -361,78 +313,19 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  const applyTelegramProfilePatch = useCallback(
-    (
-      prev: DashboardState,
-      patch: {
-        firstName?: string;
-        lastName?: string;
-        username?: string;
-        bio?: string;
-        phoneMasked?: string;
-        photoUrl?: string;
-        currentAvatarUrl?: string;
-      }
-    ): DashboardState => {
-      const nextFirst = patch.firstName ?? prev.profile.firstName;
-      const nextLast = patch.lastName ?? prev.profile.lastName;
-      const nextUsername = patch.username ?? prev.profile.username;
-      const nextBio = patch.bio ?? prev.profile.bio;
-      const nextPhone = patch.phoneMasked || prev.status.phoneMasked;
-      const nextAccount =
-        `${nextFirst} ${nextLast}`.trim() || nextUsername || prev.status.connectedAccount;
-      const rawCandidateAvatar = patch.photoUrl || patch.currentAvatarUrl;
-      const safeCandidateAvatar =
-        typeof rawCandidateAvatar === 'string' &&
-        (rawCandidateAvatar.startsWith('https://') ||
-          rawCandidateAvatar.startsWith('/') ||
-          rawCandidateAvatar.startsWith('data:image/jpeg;base64,') ||
-          rawCandidateAvatar.startsWith('data:image/png;base64,') ||
-          rawCandidateAvatar.startsWith('data:image/webp;base64,'))
-          ? rawCandidateAvatar
-          : '';
-      const nextAvatar = safeCandidateAvatar || prev.profile.currentAvatarUrl;
-
-      return {
-        ...prev,
-        status: {
-          ...prev.status,
-          connectedAccount: nextAccount,
-          phoneMasked: nextPhone,
-        },
-        profile: {
-          ...prev.profile,
-          firstName: nextFirst,
-          lastName: nextLast,
-          username: nextUsername,
-          bio: nextBio,
-          currentAvatarUrl: nextAvatar,
-        },
-      };
-    },
-    []
-  );
-
   const userId = user?.id ?? '';
   const lastFocusSyncRef = useRef(0);
 
   const syncFullStateFromServer = useCallback(async (showErrorToast = false) => {
     let attempts = 0;
     let serverState: DashboardState | null = null;
-    let cfg: PublicServerConfig = EMPTY_SERVER_CONFIG;
     while (attempts < 2 && !serverState) {
       attempts += 1;
-      const [fetchedCfg, fetchedState] = await Promise.all([
-        fetchServerConfig(),
-        fetchDashboardState(),
-      ]);
-      cfg = fetchedCfg;
-      serverState = fetchedState;
+      serverState = await fetchDashboardState();
       if (!serverState && attempts < 2) {
         await new Promise((r) => window.setTimeout(r, 450));
       }
     }
-    setServerConfig(cfg);
     if (serverState) {
       setState({
         ...serverState,
@@ -469,7 +362,6 @@ export default function App() {
       hydratedFromServerRef.current = false;
       setHydratingDb(false);
       setState(INITIAL_STATE);
-      setServerConfig(EMPTY_SERVER_CONFIG);
       return;
     }
     let active = true;
@@ -519,371 +411,6 @@ export default function App() {
     }, 3600);
   }, []);
 
-  const appendLog = useCallback((entry: Omit<LogEntry, 'id' | 'timestamp'>) => {
-    const next: LogEntry = {
-      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      timestamp: nowTimeString(),
-      ...entry,
-    };
-    setState((prev) => ({
-      ...prev,
-      logs: [...prev.logs.slice(-199), next],
-    }));
-  }, []);
-
-  useEffect(() => {
-    if (!authenticated || !logStreaming) return;
-    const interval = window.setInterval(async () => {
-      const [logsRes, memRes] = await Promise.all([
-        serverProxyRequest<{ logs?: LogEntry[] }>('/api/logs', 'GET'),
-        serverProxyRequest<{
-          conversations?: ConversationRecord[];
-          reactionMemory?: ReactionMemoryRecord[];
-        }>('/api/memory', 'GET'),
-      ]);
-      setState((prev) => ({
-        ...prev,
-        logs:
-          logsRes.ok && Array.isArray(logsRes.data?.logs)
-            ? logsRes.data!.logs!
-            : prev.logs,
-        conversations:
-          memRes.ok && Array.isArray(memRes.data?.conversations)
-            ? memRes.data!.conversations!
-            : prev.conversations,
-        reactionMemory:
-          memRes.ok && Array.isArray(memRes.data?.reactionMemory)
-            ? memRes.data!.reactionMemory!
-            : prev.reactionMemory,
-      }));
-    }, 8000);
-    return () => window.clearInterval(interval);
-  }, [authenticated, logStreaming]);
-
-  const callApi = async (
-    endpoint: string,
-    method: 'POST' | 'PUT' | 'DELETE',
-    body?: unknown
-  ): Promise<boolean> => {
-    const res = await serverProxyRequest(endpoint, method, body);
-    if (!res.ok) {
-      pushToast('error', res.message || res.errorType || 'So‘rovni bajarib bo‘lmadi.');
-      appendLog({
-        level: 'ERROR',
-        module: 'api',
-        message: `${method} ${endpoint} — ${res.errorType || 'Xatolik'}: ${res.message ?? ''}`,
-      });
-      return false;
-    }
-    return true;
-  };
-
-  const handleToggleBot = async () => {
-    const nextRunning = !state.status.running;
-    const ok = await callApi('/api/bot/toggle', 'POST', {
-      running: nextRunning,
-    });
-    if (!ok) return;
-    setState((prev) => ({
-      ...prev,
-      status: {
-        ...prev.status,
-        running: nextRunning,
-        lastActivityAt: 'Hozirgina',
-      },
-    }));
-    appendLog({
-      level: nextRunning ? 'SUCCESS' : 'WARNING',
-      module: 'client',
-      message: nextRunning
-        ? 'Agent ishga tushirildi.'
-        : 'Agent foydalanuvchi tomonidan to‘xtatildi.',
-    });
-    pushToast(
-      nextRunning ? 'success' : 'info',
-      nextRunning ? 'Userbot ishga tushirildi.' : 'Userbot to‘xtatildi.'
-    );
-  };
-
-  const handleSaveProfile = async (next: ProfileSettings) => {
-    const res = await serverProxyRequest<{ profile?: ProfileSettings }>(
-      '/api/profile',
-      'PUT',
-      next
-    );
-    if (!res.ok) {
-      pushToast('error', res.message || res.errorType || 'Profilni saqlab bo‘lmadi.');
-      return;
-    }
-    const saved = res.data?.profile ?? next;
-    setState((prev) => ({
-      ...prev,
-      status: {
-        ...prev.status,
-        connectedAccount: `${saved.firstName} ${saved.lastName}`.trim() || prev.status.connectedAccount,
-      },
-      profile: saved,
-    }));
-    appendLog({
-      level: 'SUCCESS',
-      module: 'profile',
-      message: `Profil saqlandi: ${saved.firstName} ${saved.lastName}.`,
-    });
-    pushToast('success', 'Profil sozlamalari bazaga saqlandi.');
-  };
-
-  const handleSyncProfileFromTelegram = async () => {
-    setSyncingProfile(true);
-    try {
-      const res = await serverProxyRequest<{
-        profile?: {
-          firstName?: string;
-          lastName?: string;
-          username?: string;
-          bio?: string;
-          phoneMasked?: string;
-          photoUrl?: string;
-          currentAvatarUrl?: string;
-        };
-      }>('/api/profile', 'GET');
-      if (res.ok && res.data?.profile) {
-        setState((prev) =>
-          applyTelegramProfilePatch(prev, res.data!.profile!)
-        );
-        pushToast('success', 'Profil ma’lumotlari yangilandi.');
-      } else {
-        pushToast('error', res.message || 'Profilni yangilab bo‘lmadi.');
-      }
-    } finally {
-      setSyncingProfile(false);
-    }
-  };
-
-  const handleSaveAI = async (next: AISettings) => {
-    const ok = await callApi('/api/ai', 'PUT', {
-      ...next,
-      apiKey: next.apiKey || undefined,
-    });
-    if (!ok) return;
-    setState((prev) => ({ ...prev, ai: { ...next, apiKey: '' } }));
-    appendLog({
-      level: 'SUCCESS',
-      module: 'ai',
-      message: `AI sozlamalari yangilandi (model: ${next.modelName}).`,
-    });
-    pushToast('success', 'AI sozlamalari saqlandi.');
-  };
-
-  const handleSaveReactions = async (
-    next: ReactionSettings,
-    toastMessage = 'Reaksiya sozlamalari saqlandi.'
-  ): Promise<boolean> => {
-    const res = await serverProxyRequest<{ reactions?: ReactionSettings }>(
-      '/api/reactions',
-      'PUT',
-      next
-    );
-    if (!res.ok) {
-      pushToast('error', res.message || res.errorType || 'Reaksiyalarni saqlab bo‘lmadi.');
-      appendLog({
-        level: 'ERROR',
-        module: 'reactions',
-        message: `PUT /api/reactions — ${res.errorType || 'Xatolik'}: ${res.message ?? ''}`,
-      });
-      return false;
-    }
-    const saved = res.data?.reactions ?? next;
-    setState((prev) => ({ ...prev, reactions: saved }));
-    appendLog({
-      level: 'SUCCESS',
-      module: 'reactions',
-      message: `Reaksiyalar saqlandi: ${saved.rules.length} ta qoida (${saved.enabled ? 'yoqilgan' : 'o‘chirilgan'}).`,
-    });
-    if (toastMessage) pushToast('success', toastMessage);
-    return true;
-  };
-
-  const handleRefreshReactions = async () => {
-    setRefreshingReactions(true);
-    try {
-      const [rxRes, memRes] = await Promise.all([
-        serverProxyRequest<{ reactions?: ReactionSettings | null }>(
-          '/api/reactions',
-          'GET'
-        ),
-        serverProxyRequest<{ reactionMemory?: ReactionMemoryRecord[] }>(
-          '/api/memory',
-          'GET'
-        ),
-      ]);
-      if (!rxRes.ok) {
-        pushToast('error', rxRes.message || rxRes.errorType || 'Reaksiyalarni yuklab bo‘lmadi.');
-        return;
-      }
-      setState((prev) => ({
-        ...prev,
-        reactions:
-          rxRes.data?.reactions && typeof rxRes.data.reactions === 'object'
-            ? rxRes.data.reactions
-            : prev.reactions,
-        reactionMemory:
-          memRes.ok && Array.isArray(memRes.data?.reactionMemory)
-            ? memRes.data!.reactionMemory!
-            : prev.reactionMemory,
-      }));
-      pushToast('success', 'Reaksiya qoidalari va hodisalari yangilandi.');
-    } finally {
-      setRefreshingReactions(false);
-    }
-  };
-
-  const handleSyncReactionsFromTelegram = async () => {
-    setSyncingReactions(true);
-    try {
-      const res = await serverProxyRequest<{
-        reactions?: ReactionSettings;
-        reactionMemory?: ReactionMemoryRecord[];
-        emojiCount?: number;
-      }>('/api/reactions/sync', 'POST');
-      if (!res.ok) {
-        pushToast('error', res.message || 'Telegramdan reaksiyalarni yuklab bo‘lmadi.');
-        return;
-      }
-      setState((prev) => ({
-        ...prev,
-        reactions: res.data?.reactions ?? prev.reactions,
-        reactionMemory: Array.isArray(res.data?.reactionMemory)
-          ? res.data!.reactionMemory!
-          : prev.reactionMemory,
-      }));
-      pushToast(
-        'success',
-        `Telegramdan ${res.data?.emojiCount ?? res.data?.reactions?.telegramEmojis?.length ?? 0} ta reaksiya emojisi yuklandi.`
-      );
-    } finally {
-      setSyncingReactions(false);
-    }
-  };
-
-  const handleSaveGroups = async (next: GroupSettings) => {
-    const ok = await callApi('/api/groups', 'PUT', next);
-    if (!ok) return;
-    setState((prev) => ({ ...prev, groups: next }));
-    appendLog({
-      level: 'SUCCESS',
-      module: 'groups',
-      message: `Guruh sozlamalari saqlandi (${next.groups.filter((g) => g.enabled).length} ta faol).`,
-    });
-    pushToast('success', 'Guruh sozlamalari saqlandi.');
-  };
-
-  const handleSyncGroupsFromTelegram = async () => {
-    setSyncingGroups(true);
-    try {
-      const res = await serverProxyRequest<{ groups?: GroupSettings }>(
-        '/api/groups/sync',
-        'POST'
-      );
-      if (!res.ok) {
-        pushToast('error', res.message || res.errorType || 'Guruhlarni yuklab bo‘lmadi.');
-        return;
-      }
-      if (res.data?.groups && typeof res.data.groups === 'object') {
-        const normalized = normalizeGroupSettings(res.data.groups, state.groups);
-        setState((prev) => ({
-          ...prev,
-          groups: normalizeGroupSettings(res.data!.groups!, prev.groups),
-        }));
-        pushToast(
-          'success',
-          `${normalized.groups.length} ta guruh yangilandi.`
-        );
-      }
-    } finally {
-      setSyncingGroups(false);
-    }
-  };
-
-  const handleRefreshMemory = async () => {
-    setRefreshingMemory(true);
-    try {
-      const res = await serverProxyRequest<{
-        conversations?: ConversationRecord[];
-        reactionMemory?: ReactionMemoryRecord[];
-      }>('/api/memory', 'GET');
-      if (!res.ok) {
-        pushToast('error', res.message || res.errorType || 'Xotirani yuklab bo‘lmadi.');
-        return;
-      }
-      setState((prev) => ({
-        ...prev,
-        conversations: Array.isArray(res.data?.conversations)
-          ? res.data!.conversations!
-          : prev.conversations,
-        reactionMemory: Array.isArray(res.data?.reactionMemory)
-          ? res.data!.reactionMemory!
-          : prev.reactionMemory,
-      }));
-      pushToast('success', 'Xotira yangilandi.');
-    } finally {
-      setRefreshingMemory(false);
-    }
-  };
-
-  const handleDeleteConversation = async (id: string) => {
-    const ok = await callApi(
-      `/api/memory/conversations/${encodeURIComponent(id)}`,
-      'DELETE'
-    );
-    if (!ok) return;
-    setState((prev) => ({
-      ...prev,
-      conversations: prev.conversations.filter((c) => c.id !== id),
-    }));
-    pushToast('info', 'Suhbat tarixi o‘chirildi.');
-  };
-
-  const handleClearAllConversations = async () => {
-    const ok = await callApi('/api/memory/conversations', 'DELETE');
-    if (!ok) return;
-    setState((prev) => ({ ...prev, conversations: [] }));
-    pushToast('info', 'Barcha suhbat tarixi tozalandi.');
-  };
-
-  const handleClearReactionMemory = async () => {
-    const ok = await callApi('/api/memory/reactions', 'DELETE');
-    if (!ok) return;
-    setState((prev) => ({ ...prev, reactionMemory: [] }));
-    pushToast('info', 'Reaksiya xotirasi tozalandi.');
-  };
-
-  const handleClearLogs = async () => {
-    const ok = await callApi('/api/logs', 'DELETE');
-    if (!ok) return;
-    setState((prev) => ({ ...prev, logs: [] }));
-    pushToast('info', 'Log oynasi tozalandi.');
-  };
-
-  const handleExportMemory = () => {
-    const payload = {
-      exportedAt: new Date().toISOString(),
-      conversations: state.conversations,
-      reactionMemory: state.reactionMemory,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `agent-memory-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    pushToast('success', 'Xotira JSON formatda yuklab olindi.');
-  };
-
-  const activeGroupsCount = state.groups.groups.filter((g) => g.enabled).length;
-
   if (authenticated && hydratingDb && !hydratedFromServerRef.current) {
     return (
       <div className="flex min-h-screen items-center justify-center">
@@ -913,154 +440,7 @@ export default function App() {
           </RequireAuth>
         }
       >
-        <Route
-          index
-          element={
-            <OverviewView
-              status={state.status}
-              profile={state.profile}
-              logs={state.logs}
-              activeGroupsCount={activeGroupsCount}
-              onToggleBot={handleToggleBot}
-            />
-          }
-        />
-
-        <Route
-          path="profil"
-          element={
-            <ProfileView
-              profile={state.profile}
-              phoneMasked={state.status.phoneMasked}
-              syncing={syncingProfile}
-              onSave={handleSaveProfile}
-              onSyncTelegram={handleSyncProfileFromTelegram}
-            />
-          }
-        />
-        <Route path="profil/:tab" element={<Navigate to="/profil" replace />} />
-
-        <Route path="ai" element={<Navigate to="/sozlamalar/omniroute" replace />} />
-        <Route path="ai/prompt" element={<Navigate to="/sozlamalar/prompt" replace />} />
-        <Route path="ai/parametrlar" element={<Navigate to="/sozlamalar/prompt" replace />} />
-        <Route path="ai/:tab" element={<Navigate to="/sozlamalar/omniroute" replace />} />
-
-        <Route
-          path="reaksiyalar"
-          element={<Navigate to="/reaksiyalar/qoidalar" replace />}
-        />
-        <Route
-          path="reaksiyalar/:tab"
-          element={
-            <ReactionsView
-              reactions={state.reactions}
-              reactionMemory={state.reactionMemory}
-              refreshing={refreshingReactions}
-              syncingTelegram={syncingReactions}
-              onRefresh={handleRefreshReactions}
-              onSyncTelegram={handleSyncReactionsFromTelegram}
-              onSave={handleSaveReactions}
-            />
-          }
-        />
-        <Route
-          path="reaksiyalar/:tab/:ruleId"
-          element={
-            <ReactionsView
-              reactions={state.reactions}
-              reactionMemory={state.reactionMemory}
-              refreshing={refreshingReactions}
-              syncingTelegram={syncingReactions}
-              onRefresh={handleRefreshReactions}
-              onSyncTelegram={handleSyncReactionsFromTelegram}
-              onSave={handleSaveReactions}
-            />
-          }
-        />
-
-        <Route
-          path="guruhlar"
-          element={<Navigate to="/guruhlar/royxat" replace />}
-        />
-        <Route
-          path="guruhlar/:tab"
-          element={
-            <GroupsView
-              groups={state.groups}
-              syncing={syncingGroups}
-              onSyncTelegram={handleSyncGroupsFromTelegram}
-              onSave={handleSaveGroups}
-            />
-          }
-        />
-
-        <Route path="media" element={<Navigate to="/" replace />} />
-        <Route path="media/:type" element={<Navigate to="/" replace />} />
-
-        <Route
-          path="xotira"
-          element={<Navigate to="/xotira/suhbatlar" replace />}
-        />
-        <Route
-          path="xotira/:tab"
-          element={
-            <MemoryView
-              conversations={state.conversations}
-              reactionMemory={state.reactionMemory}
-              refreshing={refreshingMemory}
-              onRefresh={handleRefreshMemory}
-              onDeleteConversation={handleDeleteConversation}
-              onClearConversations={handleClearAllConversations}
-              onClearReactionMemory={handleClearReactionMemory}
-              onExport={handleExportMemory}
-            />
-          }
-        />
-        <Route
-          path="xotira/:tab/:id"
-          element={
-            <MemoryView
-              conversations={state.conversations}
-              reactionMemory={state.reactionMemory}
-              refreshing={refreshingMemory}
-              onRefresh={handleRefreshMemory}
-              onDeleteConversation={handleDeleteConversation}
-              onClearConversations={handleClearAllConversations}
-              onClearReactionMemory={handleClearReactionMemory}
-              onExport={handleExportMemory}
-            />
-          }
-        />
-
-        <Route
-          path="loglar"
-          element={
-            <LogsView
-              logs={state.logs}
-              streaming={logStreaming}
-              onToggleStream={() => setLogStreaming((s) => !s)}
-              onClear={handleClearLogs}
-              onCopySuccess={(msg) => pushToast('success', msg)}
-            />
-          }
-        />
-        <Route
-          path="loglar/:level"
-          element={
-            <LogsView
-              logs={state.logs}
-              streaming={logStreaming}
-              onToggleStream={() => setLogStreaming((s) => !s)}
-              onClear={handleClearLogs}
-              onCopySuccess={(msg) => pushToast('success', msg)}
-            />
-          }
-        />
-
-        <Route
-          path="hisobot"
-          element={<ReportView onNotify={pushToast} />}
-        />
+        <Route index element={<Navigate to="/agent-chat" replace />} />
 
         <Route
           path="agent-chat"
@@ -1072,28 +452,46 @@ export default function App() {
         />
 
         <Route
-          path="database"
-          element={<DatabaseView onNotify={pushToast} />}
+          path="vazifalar"
+          element={<TasksView onNotify={pushToast} />}
         />
 
         <Route
           path="sozlamalar"
-          element={<Navigate to="/sozlamalar/omniroute" replace />}
+          element={<Navigate to="/sozlamalar/telegram" replace />}
+        />
+        <Route
+          path="sozlamalar/omniroute"
+          element={<Navigate to="/sozlamalar/telegram" replace />}
+        />
+        <Route
+          path="sozlamalar/prompt"
+          element={<Navigate to="/sozlamalar/telegram" replace />}
         />
         <Route
           path="sozlamalar/:section"
-          element={
-            <SettingsView
-              ai={state.ai}
-              serverConfig={serverConfig}
-              onSaveAi={handleSaveAI}
-              onConfigUpdated={setServerConfig}
-              onNotify={pushToast}
-            />
-          }
+          element={<SettingsView onNotify={pushToast} />}
         />
 
-        <Route path="*" element={<Navigate to="/" replace />} />
+        {/* Redirect removed admin routes back to 3D Ofis */}
+        <Route path="database" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="ai/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="ai" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="loglar/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="loglar" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="hisobot" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="profil/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="profil" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="reaksiyalar/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="reaksiyalar" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="guruhlar/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="guruhlar" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="xotira/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="xotira" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="media/*" element={<Navigate to="/agent-chat" replace />} />
+        <Route path="media" element={<Navigate to="/agent-chat" replace />} />
+
+        <Route path="*" element={<Navigate to="/agent-chat" replace />} />
       </Route>
     </Routes>
   );

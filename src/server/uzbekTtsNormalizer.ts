@@ -166,6 +166,32 @@ export function normalizeUzbekForTts(
     }
   );
 
+  // Full numeric dates: "15.05.2026" -> "oʻn beshinchi may, ikki ming yigirma olti"
+  const monthNames = [
+    '',
+    'yanvar',
+    'fevral',
+    'mart',
+    'aprel',
+    'may',
+    'iyun',
+    'iyul',
+    'avgust',
+    'sentabr',
+    'oktabr',
+    'noyabr',
+    'dekabr',
+  ];
+  text = text.replace(/\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b/g, (_m, dStr: string, mStr: string, yStr: string) => {
+    const d = Number(dStr);
+    const mo = Number(mStr);
+    const y = Number(yStr);
+    if (d >= 1 && d <= 31 && mo >= 1 && mo <= 12 && y >= 1000 && y <= 2999) {
+      return `${numberToUzbekOrdinal(d)} ${monthNames[mo]}, ${numberToUzbekWords(y)}`;
+    }
+    return _m;
+  });
+
   // Years: "2026-yil" -> "ikki ming yigirma oltinchi yil"
   text = text.replace(/\b(\d{4})\s*-\s*yil\b/gi, (_m, yearStr: string) => {
     const y = Number(yearStr);
@@ -173,6 +199,12 @@ export function normalizeUzbekForTts(
       return `${numberToUzbekOrdinal(y)} yil`;
     }
     return `${yearStr} yil`;
+  });
+
+  // Temperatures: "+8°C" / "-5°C" / "22 °C"
+  text = text.replace(/([+-])?\s*(\d{1,2})\s*°\s*C\b/gi, (_m, sign: string | undefined, numStr: string) => {
+    const prefix = sign === '+' ? 'plyus ' : sign === '-' ? 'minus ' : '';
+    return `${prefix}${numberToUzbekWords(Number(numStr))} gradus`;
   });
 
   // Generic Uzbek ordinal: "1-qadam", "2-boʻlim"
@@ -196,41 +228,61 @@ export function normalizeUzbekForTts(
     return `${numberToUzbekWords(h)} ${minWords}${da}`;
   });
 
-  // Currency with spaced thousands: "100 000 so‘m" -> "yuz ming soʻm"
+  // Currency with space- or comma-separated thousands: "1,250,000 so‘m" / "100 000 so‘m"
   text = text.replace(
-    /\b(\d{1,3}(?:[\s\u00A0]\d{3})+|\d+)\s*(soʻm|som|UZS)\b/gi,
-    (_m, numStr: string) => `${numberToUzbekWords(Number(numStr.replace(/[\s\u00A0]/g, '')))} soʻm`
+    /\b(\d{1,3}(?:[,\s\u00A0]\d{3})+|\d+)\s*(soʻm|som|UZS)\b/gi,
+    (_m, numStr: string) => `${numberToUzbekWords(Number(numStr.replace(/[,\s\u00A0]/g, '')))} soʻm`
   );
 
-  // Dollar currency: "$250" or "250 USD"
-  text = text.replace(/\$\s*(\d{1,3}(?:[,\s]\d{3})+|\d+)/g, (_m, numStr: string) => {
-    return `${numberToUzbekWords(Number(numStr.replace(/[,\s]/g, '')))} dollar`;
+  // Dollar currency: "$250", "$1,250.50" or "250 USD"
+  text = text.replace(/\$\s*(\d{1,3}(?:[,\s]\d{3})+|\d+)(?:\.(\d{1,2}))?/g, (_m, intStr: string, decStr?: string) => {
+    const intWords = numberToUzbekWords(Number(intStr.replace(/[,\s]/g, '')));
+    if (decStr) {
+      return `${intWords} butun ${numberToUzbekWords(Number(decStr))} dollar`;
+    }
+    return `${intWords} dollar`;
   });
   text = text.replace(/\b(\d{1,3}(?:[,\s]\d{3})+|\d+)\s*USD\b/gi, (_m, numStr: string) => {
     return `${numberToUzbekWords(Number(numStr.replace(/[,\s]/g, '')))} dollar`;
   });
 
-  // Percentages: "15%" -> "oʻn besh foiz"
-  text = text.replace(/\b(\d+(?:[.,]\d+)?)\s*%/g, (_m, numStr: string) => {
+  // Signed & plain percentages: "+14.8%" -> "plyus oʻn toʻrt butun sakkiz foiz", "50%" -> "ellik foiz"
+  text = text.replace(/([+-])?\s*\b(\d+(?:[.,]\d+)?)\s*%/g, (_m, sign: string | undefined, numStr: string) => {
+    const prefix = sign === '+' ? 'plyus ' : sign === '-' ? 'minus ' : '';
     const normalized = numStr.replace(',', '.');
     if (normalized.includes('.')) {
       const [intP, decP] = normalized.split('.');
-      return `${numberToUzbekWords(Number(intP))} butun ${numberToUzbekWords(Number(decP))} foiz`;
+      return `${prefix}${numberToUzbekWords(Number(intP))} butun ${numberToUzbekWords(Number(decP))} foiz`;
     }
-    return `${numberToUzbekWords(Number(normalized))} foiz`;
+    return `${prefix}${numberToUzbekWords(Number(normalized))} foiz`;
   });
+
+  // Multipliers for analytics KPIs: "2x" -> "ikki baravar", "3.5x" -> "uch butun besh baravar"
+  text = text.replace(/\b(\d+(?:[.,]\d+)?)\s*[x×]\b/gi, (_m, numStr: string) => {
+    const normalized = numStr.replace(',', '.');
+    if (normalized.includes('.')) {
+      const [intP, decP] = normalized.split('.');
+      return `${numberToUzbekWords(Number(intP))} butun ${numberToUzbekWords(Number(decP))} baravar`;
+    }
+    return `${numberToUzbekWords(Number(normalized))} baravar`;
+  });
+
+  // Comma-separated thousands integers: "1,250,000" -> "bir million ikki yuz ellik ming"
+  text = text.replace(/\b\d{1,3}(?:,\d{3})+\b/g, (m) =>
+    numberToUzbekWords(Number(m.replace(/,/g, '')))
+  );
 
   // Spaced thousands integers: "100 000" -> "yuz ming"
   text = text.replace(/\b\d{1,3}(?:[\s\u00A0]\d{3})+\b/g, (m) =>
     numberToUzbekWords(Number(m.replace(/[\s\u00A0]/g, '')))
   );
 
-  // Decimal numbers: "3.14" or "2,5"
-  text = text.replace(/\b(\d+)[.,](\d{1,2})\b/g, (_m, intP: string, decP: string) => {
+  // Decimal numbers: "3.14", "0.125", or "2,5"
+  text = text.replace(/\b(\d+)[.,](\d{1,4})\b/g, (_m, intP: string, decP: string) => {
     return `${numberToUzbekWords(Number(intP))} butun ${numberToUzbekWords(Number(decP))}`;
   });
 
-  // Standalone integers: "25" -> "yigirma besh", "2026" -> "ikki ming yigirma olti"
+  // Standalone integers: "0" -> "nol", "25" -> "yigirma besh", "2026" -> "ikki ming yigirma olti"
   text = text.replace(/\b\d{1,9}\b/g, (m) => numberToUzbekWords(Number(m)));
 
   // Normalize dashes for natural pause cadence
@@ -271,13 +323,13 @@ export function normalizeUzbekForTts(
 export function buildUzbekSpeechStyle(text: string, agentId: UzbekAgentId): string {
   const personaTone: Record<UzbekAgentId, string> = {
     commander:
-      'warm, pleasant, intelligent, confident, calm, respectful, deep and moderately resonant naturally masculine voice of a highly educated Uzbek executive assistant in a premium corporate office',
+      'warm, pleasant, intelligent, confident, calm, respectful, deep and moderately resonant naturally masculine voice of a highly educated Uzbek male executive director in a premium corporate office',
     scout:
-      'warm, capable, naturally masculine, confident yet approachable educated Uzbek specialist voice, friendly without sounding overly cheerful',
+      'warm, capable, naturally masculine, confident yet approachable educated Uzbek male marketing specialist voice, friendly without sounding overly cheerful',
     analyst:
-      'warm, intelligent, calm, articulate, respectful educated native Uzbek female executive analyst voice in a modern corporate office',
+      'a 20-year-old native Uzbek young woman (yigirma yoshli oʻzbek qiz) — youthful, light, soft, warm, polite, lively, modern, confident, and articulate female business analyst voice; naturally youthful energy without sounding childish, overly high-pitched, heavy, or older; speaking at a balanced medium 1.0x pace (neither too fast nor too slow)',
     sentinel:
-      'composed, crisp, calm, confident, trustworthy educated native Uzbek female specialist voice',
+      'composed, crisp, calm, confident, trustworthy, naturally masculine educated native Uzbek male software engineer voice',
   };
 
   const hasGreeting = /assalomu alaykum|xush kelibsiz|yaxshimisiz|labbay|salom/i.test(text);

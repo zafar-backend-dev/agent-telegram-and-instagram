@@ -7,6 +7,7 @@ import {
   markGeminiKeyFailure,
   markGeminiKeySuccess,
 } from '../db/agentSecrets.ts';
+import { readGlobalAiSettings } from '../db/globalSettings.ts';
 import {
   type UzbekAgentId,
   buildUzbekSpeechStyle,
@@ -23,14 +24,17 @@ export const ALLOWED_TTS_VOICES = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']
 export type TtsVoiceName = (typeof ALLOWED_TTS_VOICES)[number];
 
 export const AGENT_VOICE_MAP: Record<UzbekAgentId, TtsVoiceName> = {
-  commander: 'Charon',
-  analyst: 'Kore',
-  scout: 'Puck',
-  sentinel: 'Zephyr',
+  commander: 'Charon', // Javlon — erkak ovozi (chuqur, ishonchli)
+  analyst: 'Zephyr',   // Madina — 20 yoshli qiz ovozi (yengil, yumshoq, jonli)
+  scout: 'Puck',       // Aziz — erkak ovozi (faol, samimiy)
+  sentinel: 'Fenrir',  // Sardor — erkak ovozi (vazmin, aniq)
 };
 
-export const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
-export const TTS_LANG_VERSION = 'uz-UZ-native-elite-v3';
+const FEMALE_VOICES: ReadonlySet<TtsVoiceName> = new Set(['Zephyr', 'Kore']);
+const MALE_VOICES: ReadonlySet<TtsVoiceName> = new Set(['Charon', 'Fenrir', 'Puck']);
+
+export const TTS_MODEL = 'gemini-3.8-flash-tts';
+export const TTS_LANG_VERSION = 'uz-UZ-flash-tts-v5';
 
 const UPSTREAM_TIMEOUT_MS = 25_000;
 const MAX_TRANSIENT_RETRIES = 2;
@@ -103,6 +107,75 @@ function getAudioAiClient(apiKey: string): GoogleGenAI {
   });
   audioClientCache.set(key, client);
   return client;
+}
+
+const audioKeyCursorGlobal = globalThis as typeof globalThis & {
+  _geminiAudioKeyCursor?: Map<number, number>;
+};
+function getAudioKeyCursorMap(): Map<number, number> {
+  if (!audioKeyCursorGlobal._geminiAudioKeyCursor) {
+    audioKeyCursorGlobal._geminiAudioKeyCursor = new Map<number, number>();
+  }
+  return audioKeyCursorGlobal._geminiAudioKeyCursor;
+}
+
+interface KeyCandidate {
+  id?: number;
+  label: string;
+  apiKey: string;
+  isCooling?: boolean;
+}
+
+/**
+ * Full rotating Gemini API key pool for TTS & STT:
+ * 1) Rotates across all healthy uploaded keys (round-robin) so quota lasts maximally long.
+ * 2) Appends cooling keys sorted by soonest expiry as last-resort (since TTS/STT quotas can differ from chat).
+ * 3) Always appends server GEMINI_API_KEY env fallback if distinct from uploaded keys.
+ */
+async function getRotatedGeminiKeyCandidates(userId: number): Promise<KeyCandidate[]> {
+  const globalAi = await readGlobalAiSettings();
+  const globalEnabled = globalAi.geminiApiKeys.filter((k) => k.enabled && k.status !== 'invalid');
+  const seen = new Set<string>();
+  const candidates: KeyCandidate[] = [];
+  const pushUnique = (item: KeyCandidate) => {
+    const cleaned = item.apiKey.trim();
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    candidates.push({ ...item, apiKey: cleaned });
+  };
+
+  if (globalEnabled.length > 0) {
+    const cursorMap = getAudioKeyCursorMap();
+    const startIdx = (cursorMap.get(userId) ?? 0) % globalEnabled.length;
+    cursorMap.set(userId, (startIdx + 1) % globalEnabled.length);
+    for (let i = 0; i < globalEnabled.length; i++) {
+      const k = globalEnabled[(startIdx + i) % globalEnabled.length];
+      pushUnique({ label: k.label, apiKey: k.apiKey });
+    }
+  }
+
+  const keys = await listGeminiKeysDecrypted(userId);
+  const now = Date.now();
+  const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
+  const readyKeys = enabledKeys.filter(
+    (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
+  );
+  const coolingKeys = enabledKeys
+    .filter((k) => k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil.getTime() > now)
+    .sort((a, b) => (a.cooldownUntil?.getTime() ?? 0) - (b.cooldownUntil?.getTime() ?? 0));
+
+  for (const k of readyKeys) {
+    pushUnique({ id: k.id, label: k.label, apiKey: k.apiKey });
+  }
+  for (const k of coolingKeys) {
+    pushUnique({ id: k.id, label: k.label, apiKey: k.apiKey, isCooling: true });
+  }
+  const envKey = getServerConfig().keys.geminiApiKey;
+  if (envKey) {
+    pushUnique({ label: 'Server ENV', apiKey: envKey });
+  }
+
+  return candidates;
 }
 
 // ---------------------------------------------------------------------------
@@ -546,9 +619,16 @@ export interface TtsPlanResult {
 }
 
 export function resolveVoice(agentId: UzbekAgentId, voiceOverride?: string): TtsVoiceName {
-  return ALLOWED_TTS_VOICES.includes(voiceOverride as TtsVoiceName)
+  const candidate = ALLOWED_TTS_VOICES.includes(voiceOverride as TtsVoiceName)
     ? (voiceOverride as TtsVoiceName)
-    : AGENT_VOICE_MAP[agentId];
+    : undefined;
+  // Strictly separate Madina (female 20yo) from male agents (Javlon, Sardor, Aziz)
+  if (agentId === 'analyst') {
+    if (candidate && FEMALE_VOICES.has(candidate)) return candidate;
+    return 'Zephyr';
+  }
+  if (candidate && MALE_VOICES.has(candidate)) return candidate;
+  return AGENT_VOICE_MAP[agentId];
 }
 
 /**
@@ -855,117 +935,29 @@ async function synthesizeChunkInternal(options: {
   }
 
   try {
-    const keys = await listGeminiKeysDecrypted(options.userId);
-    const now = Date.now();
-    const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
-    const readyKeys = enabledKeys.filter(
-      (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
-    );
-    const coolingKeys = enabledKeys
-      .filter((k) => k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil.getTime() > now)
-      .sort((a, b) => (a.cooldownUntil?.getTime() ?? 0) - (b.cooldownUntil?.getTime() ?? 0));
-
-    const candidates = [...readyKeys, ...coolingKeys];
-
-    // Fallback to server GEMINI_API_KEY env var when user has no saved Gemini keys
-    if (candidates.length === 0) {
-      const envKey = getServerConfig().keys.geminiApiKey;
-      if (!envKey) {
-        return {
-          ok: false,
-          status: 503,
-          code: 'no_key',
-          retryable: false,
-          message:
-            'Faol Gemini API kaliti topilmadi. Sozlamalar → AI va Kalitlar bo‘limida kamida 1 ta kalit qo‘shing.',
-          normalizedText,
-          model: TTS_MODEL,
-        };
-      }
-      const envRes = await callSingleKeyWithBackoff({
-        apiKey: envKey,
-        normalizedText,
-        style,
-        voice: options.voice,
-        signal: options.signal,
-      });
-
-      if (envRes.ok) {
-        const wavMeta = inspectWavMetadata(envRes.audioBase64);
-        setCachedTtsAudio({
-          key: cacheKey,
-          userId: options.userId,
-          audioBase64: envRes.audioBase64,
-          mimeType: envRes.mimeType,
-          model: TTS_MODEL,
-          voice: options.voice,
-          normalizedText,
-          style,
-          keyLabel: 'Server GEMINI_API_KEY',
-          wavMeta,
-        });
-        return {
-          ok: true,
-          audioBase64: envRes.audioBase64,
-          mimeType: envRes.mimeType,
-          model: TTS_MODEL,
-          voice: options.voice,
-          normalizedText,
-          style,
-          keyLabel: 'Server GEMINI_API_KEY',
-          latencyMs: envRes.latencyMs,
-          cacheHit: false,
-          splitParts: 1,
-          wavMeta,
-        };
-      }
-
-      if (envRes.aborted) {
-        return {
-          ok: false,
-          status: 499,
-          code: 'cancelled',
-          retryable: false,
-          message: 'So‘rov bekor qilindi.',
-          normalizedText,
-          model: TTS_MODEL,
-        };
-      }
-
-      if (isTooLongError(envRes.status, envRes.message) && options.splitDepth < MAX_SPLIT_DEPTH) {
-        const halves = splitChunkInHalf(normalizedText);
-        if (halves) {
-          return synthesizeSplitPair({ ...options, normalizedText, halves });
-        }
-      }
-
-      await appendAgentLog(
-        options.userId,
-        'ERROR',
-        'ai',
-        `TTS (${TTS_MODEL}) xatoligi: ${envRes.message}`
-      ).catch(() => {});
-
-      const quota = isQuotaError(envRes.status, envRes.message);
-      const invalid = isInvalidKeyError(envRes.status, envRes.message);
+    const globalAi = await readGlobalAiSettings();
+    if (!globalAi.ttsConfig.enabled) {
       return {
         ok: false,
-        status: envRes.status || 502,
-        code: quota
-          ? 'quota'
-          : invalid
-            ? 'invalid_key'
-            : envRes.timedOut
-              ? 'timeout'
-              : isTooLongError(envRes.status, envRes.message)
-                ? 'too_long'
-                : 'upstream',
-        retryable: !quota && !invalid && isTransientError(envRes.status, envRes.message),
-        message: quota
-          ? 'Gemini TTS limiti (quota) tugadi. Biroz kutib qayta urinib ko‘ring yoki pullik kalit tanlang.'
-          : invalid
-            ? 'Gemini API kaliti noto‘g‘ri yoki ruxsat yo‘q.'
-            : `O‘zbekcha TTS xatoligi: ${envRes.message}`,
+        status: 503,
+        code: 'no_key',
+        retryable: false,
+        message: 'Ovozli o‘qish tizimi administrator tomonidan vaqtincha o‘chirilgan.',
+        normalizedText,
+        model: globalAi.ttsConfig.model || TTS_MODEL,
+      };
+    }
+
+    const candidates = await getRotatedGeminiKeyCandidates(options.userId);
+
+    if (candidates.length === 0) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'no_key',
+        retryable: false,
+        message:
+          'TTS API kaliti sozlanmagan. Administrator bilan bog‘laning.',
         normalizedText,
         model: TTS_MODEL,
       };
@@ -999,9 +991,9 @@ async function synthesizeChunkInternal(options: {
       });
 
       if (res.ok) {
-        await markGeminiKeySuccess(keyItem.id).catch(() => {});
+        if (keyItem.id) await markGeminiKeySuccess(keyItem.id).catch(() => {});
         const wavMeta = inspectWavMetadata(res.audioBase64);
-        const keyLabel = `${keyItem.label} (${keyItem.keyMask})`;
+        const keyLabel = keyItem.label;
         setCachedTtsAudio({
           key: cacheKey,
           userId: options.userId,
@@ -1062,38 +1054,40 @@ async function synthesizeChunkInternal(options: {
       if (invalidHit) sawInvalid = true;
       if (res.timedOut) sawTimeout = true;
 
-      if (quotaHit) {
-        await markGeminiKeyFailure(
-          keyItem.id,
-          'cooldown',
-          'TTS limiti tugadi — 60s kutishda',
-          60
-        ).catch(() => {});
-        await appendAgentLog(
-          options.userId,
-          'WARNING',
-          'ai',
-          `${keyItem.label} (${keyItem.keyMask}) TTS limiti tugadi — keyingi kalitga o‘tilmoqda.`
-        ).catch(() => {});
-      } else if (invalidHit) {
-        await markGeminiKeyFailure(
-          keyItem.id,
-          'invalid',
-          'API kalit noto‘g‘ri yoki ruxsat yo‘q'
-        ).catch(() => {});
-        await appendAgentLog(
-          options.userId,
-          'ERROR',
-          'ai',
-          `${keyItem.label} (${keyItem.keyMask}) TTS uchun yaroqsiz deb belgilandi.`
-        ).catch(() => {});
-      } else {
-        await appendAgentLog(
-          options.userId,
-          'ERROR',
-          'ai',
-          `TTS (${TTS_MODEL}) xatoligi (${keyItem.label}): ${res.message}`
-        ).catch(() => {});
+      if (keyItem.id) {
+        if (quotaHit) {
+          await markGeminiKeyFailure(
+            keyItem.id,
+            'cooldown',
+            'TTS limiti tugadi — keyingi kalitga o‘tildi',
+            60
+          ).catch(() => {});
+          await appendAgentLog(
+            options.userId,
+            'WARNING',
+            'ai',
+            `${keyItem.label} TTS limiti tugadi — keyingi kalitga avtomatik o‘tilmoqda.`
+          ).catch(() => {});
+        } else if (invalidHit) {
+          await markGeminiKeyFailure(
+            keyItem.id,
+            'invalid',
+            'API kalit noto‘g‘ri yoki ruxsat yo‘q'
+          ).catch(() => {});
+          await appendAgentLog(
+            options.userId,
+            'ERROR',
+            'ai',
+            `${keyItem.label} TTS uchun yaroqsiz deb belgilandi — keyingi kalitga o‘tilmoqda.`
+          ).catch(() => {});
+        } else {
+          await appendAgentLog(
+            options.userId,
+            'ERROR',
+            'ai',
+            `TTS (${TTS_MODEL}) xatoligi (${keyItem.label}): ${res.message}`
+          ).catch(() => {});
+        }
       }
     }
 
@@ -1410,22 +1404,18 @@ export async function streamUzbekSpeechPcm(options: {
     }
   }
 
-  // 2) Gather rotating keys + env fallback
-  const keys = await listGeminiKeysDecrypted(options.userId);
-  const now = Date.now();
-  const enabledKeys = keys.filter((k) => k.enabled && k.status !== 'invalid');
-  const readyKeys = enabledKeys.filter(
-    (k) => k.status !== 'cooldown' || !k.cooldownUntil || k.cooldownUntil.getTime() <= now
-  );
-  const envKey = getServerConfig().keys.geminiApiKey;
-  const candidates: Array<{ id?: number; label: string; apiKey: string }> = [
-    ...readyKeys.map((k) => ({ id: k.id, label: `${k.label} (${k.keyMask})`, apiKey: k.apiKey })),
-  ];
-  if (candidates.length === 0 && envKey) {
-    candidates.push({ label: 'Server GEMINI_API_KEY', apiKey: envKey });
+  // 2) Check global TTS enabled flag & rotate Gemini keys from read-only ai_settings
+  const globalAi = await readGlobalAiSettings();
+  if (!globalAi.ttsConfig.enabled) {
+    return {
+      ok: false,
+      status: 503,
+      message: 'Ovozli o‘qish tizimi administrator tomonidan vaqtincha o‘chirilgan.',
+    };
   }
+  const candidates = await getRotatedGeminiKeyCandidates(options.userId);
   if (candidates.length === 0) {
-    return { ok: false, status: 400, message: 'Faol Gemini API kaliti topilmadi.' };
+    return { ok: false, status: 401, message: 'TTS API kaliti yo‘q yoki sozlanmagan (401)' };
   }
 
   try {
@@ -1435,11 +1425,15 @@ export async function streamUzbekSpeechPcm(options: {
   }
 
   try {
+    let lastError = 'Audio yaratilmadi — model javob qaytarmadi.';
+    let lastStatus = 502;
+    let sawUpstreamError = false;
     for (const candidate of candidates) {
       if (options.signal?.aborted) return { ok: false, status: 499, message: 'Bekor qilindi.' };
-      const pcmBuffers: Buffer[] = [];
-      let emitted = false;
-      try {
+      const attemptStream = async (includeLanguageTag: boolean) => {
+        const pcmBuffers: Buffer[] = [];
+        let emitted = false;
+        const speechEntry = includeLanguageTag ? { language: 'uz-UZ', voice } : { voice };
         const audioAi = getAudioAiClient(candidate.apiKey);
         const stream = await audioAi.interactions.create({
           model: TTS_MODEL,
@@ -1457,7 +1451,7 @@ export async function streamUzbekSpeechPcm(options: {
           ],
           response_format: { type: 'audio' },
           generation_config: {
-            speech_config: [{ language: 'uz-UZ', voice }],
+            speech_config: [speechEntry],
           },
           stream: true,
           store: false,
@@ -1474,9 +1468,26 @@ export async function streamUzbekSpeechPcm(options: {
             options.onPcmChunk(event.delta.data);
           }
         }
+        return { pcmBuffers, emitted };
+      };
 
-        if (pcmBuffers.length > 0) {
-          const fullPcm = Buffer.concat(pcmBuffers);
+      let emittedAny = false;
+      try {
+        let result: { pcmBuffers: Buffer[]; emitted: boolean };
+        try {
+          result = await attemptStream(true);
+        } catch (firstErr) {
+          const firstDetails = extractErrorDetails(firstErr);
+          if (firstDetails.status === 400 && /language/i.test(firstDetails.message)) {
+            result = await attemptStream(false);
+          } else {
+            throw firstErr;
+          }
+        }
+        emittedAny = result.emitted;
+
+        if (result.pcmBuffers.length > 0) {
+          const fullPcm = Buffer.concat(result.pcmBuffers);
           const wav = buildWavFromPcm(fullPcm, 24000, 1, 16);
           const audioBase64 = wav.toString('base64');
           setCachedTtsAudio({
@@ -1501,21 +1512,171 @@ export async function streamUzbekSpeechPcm(options: {
           };
         }
       } catch (err) {
-        const msg = String((err as { message?: string })?.message || err || 'TTS error');
-        const status = Number((err as { status?: number })?.status || 0);
-        if (emitted) {
-          return { ok: false, status: 502, message: msg.slice(0, 180) };
+        sawUpstreamError = true;
+        const { status, message } = extractErrorDetails(err);
+        lastStatus = status > 0 ? status : 502;
+        lastError = message.slice(0, 240);
+        if (emittedAny) {
+          return { ok: false, status: lastStatus, message: lastError };
         }
-        if (candidate.id && isQuotaError(status, msg)) {
-          await markGeminiKeyFailure(candidate.id, 'cooldown', 'TTS limiti tugadi', 60).catch(() => {});
-        } else if (candidate.id && isInvalidKeyError(status, msg)) {
+        if (candidate.id && isQuotaError(status, message)) {
+          lastStatus = 429;
+          await markGeminiKeyFailure(candidate.id, 'cooldown', 'TTS limiti tugadi — keyingi kalitga o‘tildi', 60).catch(() => {});
+          await appendAgentLog(options.userId, 'WARNING', 'ai', `${candidate.label} Live TTS limiti tugadi — keyingi kalitga o‘tilmoqda.`).catch(() => {});
+        } else if (candidate.id && isInvalidKeyError(status, message)) {
+          lastStatus = status === 403 ? 403 : 401;
           await markGeminiKeyFailure(candidate.id, 'invalid', 'API kalit yaroqsiz').catch(() => {});
+          await appendAgentLog(options.userId, 'ERROR', 'ai', `${candidate.label} Live TTS uchun yaroqsiz — keyingi kalitga o‘tilmoqda.`).catch(() => {});
+        } else if (isTransientError(status, message) && status === 503) {
+          lastStatus = 503;
         }
       }
     }
-    return { ok: false, status: 502, message: 'Live Uzbek TTS oqimini ochib bo‘lmadi.' };
+    return {
+      ok: false,
+      status: sawUpstreamError ? lastStatus : 502,
+      message: sawUpstreamError ? lastError : 'Audio yaratilmadi — model javob qaytarmadi.',
+    };
   } finally {
     releaseUserSlot(options.userId);
   }
 }
+
+export const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+const TRANSCRIBE_FALLBACK_MODEL = 'gemini-transcribe-1';
+
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/aac',
+  'audio/flac',
+]);
+
+function normalizeAudioMimeType(raw?: string): string {
+  const base = String(raw || '').split(';')[0].trim().toLowerCase();
+  if (ALLOWED_AUDIO_MIMES.has(base)) {
+    return base === 'audio/x-wav' ? 'audio/wav' : base === 'audio/mpeg' ? 'audio/mp3' : base;
+  }
+  return 'audio/webm';
+}
+
+function cleanTranscriptText(raw: string): string {
+  const trimmed = raw
+    .replace(/^\s*["'«“]+|["'»”]+\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!trimmed) return '';
+  if (/^(\[?(silence|no speech|inaudible|music|blank_audio)\]?|\.+|-+)$/i.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+/**
+ * Primary server-side Uzbek speech-to-text using `gemini-3.5-transcribe` (`v1beta`).
+ * Uses the full rotating Gemini API key pool (automatic failover when any key hits quota or errors).
+ */
+export async function transcribeUzbekAudio(options: {
+  userId: number;
+  audioBase64: string;
+  mimeType?: string;
+  language?: string;
+  signal?: AbortSignal;
+}): Promise<
+  | { ok: true; text: string; model: string; keyLabel?: string; latencyMs: number }
+  | { ok: false; status: number; message: string }
+> {
+  const start = performance.now();
+  const cleanBase64 = options.audioBase64.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
+  if (!cleanBase64 || cleanBase64.length < 120) {
+    return { ok: true, text: '', model: TRANSCRIBE_MODEL, latencyMs: 0 };
+  }
+  const cleanMime = normalizeAudioMimeType(options.mimeType);
+
+  const candidates = await getRotatedGeminiKeyCandidates(options.userId);
+  if (candidates.length === 0) {
+    return { ok: false, status: 503, message: 'Faol Gemini API kaliti topilmadi.' };
+  }
+
+  const langPrompt =
+    options.language === 'en'
+      ? 'Transcribe this spoken English audio verbatim. Return only the spoken words, or an empty string if silent.'
+      : 'You are an expert Uzbek speech transcriber (language: uz-UZ, Uzbek Latin script). Transcribe the audio accurately in standard Uzbek Latin spelling (use correct oʻ, gʻ, sh, ch, ng, q, x, h). Common names and commands include: Javlon, Madina, Sardor, Aziz, xo‘jayin, o‘rningdan tur, oldimga kel, bor ishingga, ishingga qayt, hisobot ber. Return ONLY the exact spoken words without quotes, labels, or explanations. If there is only silence, breathing, or background noise, return an empty string.';
+
+  const modelOrder = [TRANSCRIBE_MODEL, TRANSCRIBE_FALLBACK_MODEL];
+  let lastError = 'Ovozni matnga aylantirib bo‘lmadi.';
+
+  for (const candidate of candidates) {
+    if (options.signal?.aborted) {
+      return { ok: false, status: 499, message: 'So‘rov bekor qilindi.' };
+    }
+
+    for (const modelName of modelOrder) {
+      const timeoutCtrl = new AbortController();
+      const timer = setTimeout(() => timeoutCtrl.abort(), 16_000);
+      const onExternalAbort = () => timeoutCtrl.abort();
+      options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+      try {
+        const audioAi = getAudioAiClient(candidate.apiKey);
+        const interaction = (await audioAi.interactions.create(
+          {
+            model: modelName,
+            input: [
+              {
+                type: 'audio',
+                data: cleanBase64,
+                mime_type: cleanMime,
+              },
+              {
+                type: 'text',
+                text: langPrompt,
+              },
+            ],
+            store: false,
+          } as unknown as Parameters<typeof audioAi.interactions.create>[0],
+          { signal: timeoutCtrl.signal } as unknown as Parameters<typeof audioAi.interactions.create>[1]
+        )) as { output_text?: string };
+
+        const text = cleanTranscriptText(String(interaction?.output_text || ''));
+        if (candidate.id) await markGeminiKeySuccess(candidate.id).catch(() => {});
+        return {
+          ok: true,
+          text,
+          model: modelName,
+          keyLabel: candidate.label,
+          latencyMs: Math.round(performance.now() - start),
+        };
+      } catch (err) {
+        const msg = String((err as { message?: string })?.message || err || 'STT error');
+        const status = Number((err as { status?: number })?.status || 0);
+        lastError = msg.slice(0, 180);
+
+        // Only try fallback model on the same key if model is not found (404)
+        if (status === 404 && modelName === TRANSCRIBE_MODEL) {
+          continue;
+        }
+        if (candidate.id && isQuotaError(status, msg)) {
+          await markGeminiKeyFailure(candidate.id, 'cooldown', 'STT limiti tugadi — keyingi kalitga o‘tildi', 60).catch(() => {});
+          await appendAgentLog(options.userId, 'WARNING', 'ai', `${candidate.label} Gemini Transcribe limiti tugadi — keyingi kalitga o‘tilmoqda.`).catch(() => {});
+        } else if (candidate.id && isInvalidKeyError(status, msg)) {
+          await markGeminiKeyFailure(candidate.id, 'invalid', 'API kalit yaroqsiz').catch(() => {});
+          await appendAgentLog(options.userId, 'ERROR', 'ai', `${candidate.label} Gemini Transcribe uchun yaroqsiz — keyingi kalitga o‘tilmoqda.`).catch(() => {});
+        }
+        break; // Move to next API key in pool
+      } finally {
+        clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
+
+  return { ok: false, status: 502, message: lastError };
+}
+
 

@@ -1,15 +1,8 @@
 import React from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
-  LayoutDashboard,
-  UserRound,
-  HeartHandshake,
-  Users,
-  Database,
-  Terminal,
-  BarChart3,
   Sparkles,
-  Server,
+  ClipboardCheck,
   Settings,
   LogOut,
   X,
@@ -23,16 +16,9 @@ export const NAV_ITEMS: Array<{
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'overview', path: '/', label: 'Bosh sahifa', icon: LayoutDashboard },
-  { id: 'profile', path: '/profil', label: 'Profil', icon: UserRound },
-  { id: 'reactions', path: '/reaksiyalar', label: 'Reaksiyalar', icon: HeartHandshake },
-  { id: 'groups', path: '/guruhlar', label: 'Guruhlar', icon: Users },
-  { id: 'memory', path: '/xotira/suhbatlar', label: 'Xotira', icon: Database },
-  { id: 'logs', path: '/loglar', label: 'Loglar', icon: Terminal },
-  { id: 'report', path: '/hisobot', label: 'Hisobot', icon: BarChart3 },
-  { id: 'agent-chat', path: '/agent-chat', label: 'Agent Chat', icon: Sparkles },
-  { id: 'database', path: '/database', label: 'Database', icon: Server },
-  { id: 'settings', path: '/sozlamalar/omniroute', label: 'Sozlamalar', icon: Settings },
+  { id: 'agent-chat', path: '/agent-chat', label: '3D Ofis', icon: Sparkles },
+  { id: 'tasks', path: '/vazifalar', label: 'Vazifalar', icon: ClipboardCheck },
+  { id: 'settings', path: '/sozlamalar/telegram', label: 'Sozlamalar', icon: Settings },
 ];
 
 export function Sidebar({
@@ -63,7 +49,7 @@ export function Sidebar({
       {/* Header */}
       <div className="flex items-center justify-between gap-2 px-5 pt-6 pb-5">
         <NavLink
-          to="/profil"
+          to="/agent-chat"
           onClick={onCloseMobile}
           className="flex min-w-0 flex-1 items-center gap-3 text-left transition-opacity hover:opacity-90 focus-visible:outline-none"
         >

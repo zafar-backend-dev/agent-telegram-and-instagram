@@ -96,14 +96,14 @@ export function validateExternalUrl(
         errorCode: 'HTTPS_ERROR',
         message: allowLocal
           ? 'HTTP faqat localhost / 127.0.0.1 / [::1] uchun ruxsat etiladi. Tashqi manzillar uchun https:// ishlating.'
-          : 'HTTPS Xatolik — faqat https:// manzil qabul qilinadi.',
+          : 'Bulutli serverda localhost HTTP manzili ishlamaydi — HTTPS tunnel (ngrok yoki Cloudflare Tunnel) orqali https:// manzilini kiriting yoki Gemini Pool rejimidan foydalaning.',
       };
     }
   } else if (parsed.protocol !== 'https:') {
     return {
       ok: false,
       errorCode: 'HTTPS_ERROR',
-      message: 'Faqat https:// manzil qabul qilinadi.',
+      message: 'Faqat https:// manzil qabul qilinadi (mahalliy server uchun ngrok / Cloudflare Tunnel ishlating).',
     };
   }
   if (isPrivateOrLoopbackHost(parsed.hostname) && !(allowLocal && isLoopback)) {

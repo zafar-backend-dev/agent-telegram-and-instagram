@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { getServerConfig, sanitizeApiRequestPath } from '../../const.js';
 import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import {
@@ -13,7 +14,6 @@ import {
   getFullReportForUser,
   getOrCreateUser,
   listAgentChatMessagesForUser,
-  saveAiForUser,
   saveGroupsForUser,
   saveMediaForUser,
   saveProfileForUser,
@@ -22,29 +22,17 @@ import {
   toggleBotStatusForUser,
 } from '../db/agentStore.ts';
 import {
-  buildPoolFromInput,
-  createPool,
-  ensureDatabaseSchemaOnPool,
-  isDatabaseConfigured,
-  probeDatabasePool,
-  reconfigureDatabasePool,
-  testDatabaseConnection,
-} from '../db/index.ts';
-import { isReadOnlyRuntime, upsertEnvFile } from './envManager.ts';
-import {
-  addGeminiKeysForUser,
   buildEnhancedPublicConfig,
-  deleteGeminiKeyForUser,
   getDecryptedSecretsForUser,
-  listGeminiKeysDecrypted,
-  listGeminiKeysPublic,
-  markGeminiKeyFailure,
-  markGeminiKeySuccess,
-  updateAgentSecretsForUser,
-  updateGeminiKeyForUser,
 } from '../db/agentSecrets.ts';
+import { getGlobalSettingsForAdminApi } from '../db/globalSettings.ts';
 import {
-  callSingleGeminiKey,
+  disconnectUserTelegramIntegration,
+  getUserTelegramIntegrationDecrypted,
+  listUserIntegrationsPublic,
+  upsertUserTelegramIntegration,
+} from '../db/userIntegrations.ts';
+import {
   generateAiReplyWithFailover,
   streamAiReplyWithFailover,
 } from './aiRouter.ts';
@@ -70,16 +58,19 @@ import {
   verifyTelegramLoginCode,
   verifyTelegramLoginPassword,
 } from './telegramAgent.ts';
-import { isLocalBackendAllowed, validateExternalUrl } from './urlSafety.ts';
+import {
+  isTelegramBotWorkerOnline,
+  startTelegramBotWorker,
+  stopTelegramBotWorker,
+  verifyTelegramBotToken,
+} from './telegramBotWorker.ts';
+import { isLocalBackendAllowed } from './urlSafety.ts';
 import { AVATAR_GALLERY } from '../data/defaults.ts';
 import type {
-  AISettings,
   AgentChatRequestMode,
   AgentChatSnapshot,
   AgentPersonaId,
-  AiProviderMode,
   ConversationMessage,
-  GeminiKeyItem,
   GroupSettings,
   MediaCapability,
   ProfileSettings,
@@ -104,11 +95,55 @@ async function resolveAuthUser(req: AuthRequest) {
 }
 
 function sendDbError(res: Response, error: unknown): void {
-  const message =
+  const rawMessage =
     error instanceof Error && error.message
       ? error.message
       : 'So‘rovni bajarishda xatolik yuz berdi.';
+  const looksLikeDbError =
+    /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|password authentication|ssl|relation .* does not exist|column .* does not exist|database|postgres|supabase|pool/i.test(
+      rawMessage
+    );
+  const message = looksLikeDbError
+    ? `DB ulanish xatosi: ${rawMessage}`
+    : rawMessage;
+  console.error('[DB Error]', rawMessage);
   res.status(500).json({ ok: false, message });
+}
+
+function sha256Digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+function requireAdminToken(req: Request, res: Response, next: NextFunction): void {
+  const configuredToken = (getServerConfig().admin?.apiToken || '').trim();
+  if (!configuredToken) {
+    res.status(503).json({
+      ok: false,
+      message: 'Admin API tokeni server muhitida sozlanmagan.',
+    });
+    return;
+  }
+
+  const authHeader = req.headers.authorization;
+  const bearerToken =
+    typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+  const headerToken =
+    typeof req.headers['x-admin-token'] === 'string'
+      ? req.headers['x-admin-token'].trim()
+      : '';
+  const provided = bearerToken || headerToken;
+
+  if (!provided || !timingSafeEqual(sha256Digest(provided), sha256Digest(configuredToken))) {
+    res.status(401).json({
+      ok: false,
+      message: 'Admin autentifikatsiyasi talab qilinadi.',
+    });
+    return;
+  }
+
+  next();
 }
 
 export function createApiApp(): express.Express {
@@ -165,230 +200,214 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // --- Config (encrypted secrets stored in Cloud SQL; masked on return) ---
+  // --- User-Scoped Public Config (Zero admin keys/URLs/masks exposed) ---
   app.get('/api/config', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
-      const { userId } = await resolveAuthUser(req);
-      const cfg = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
+      const { userId, uid } = await resolveAuthUser(req);
+      const online = isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid);
+      const cfg = await buildEnhancedPublicConfig(userId, online);
       res.json(cfg);
     } catch (error) {
       sendDbError(res, error);
     }
   });
 
-  app.put('/api/config', requireAuth, async (req: AuthRequest, res: Response) => {
+  // --- Read-Only Global Settings Endpoint (External Admin Panel; requires ADMIN_API_TOKEN) ---
+  app.get('/api/settings', requireAdminToken, async (_req: Request, res: Response) => {
     try {
-      const { userId } = await resolveAuthUser(req);
-      const allowLocal = isLocalBackendAllowed(req);
-      const body = (req.body || {}) as Record<string, unknown>;
-
-      let omniRouteUrl: string | undefined;
-      if (typeof body.omniRouteUrl === 'string') {
-        const trimmed = body.omniRouteUrl.trim();
-        if (trimmed) {
-          const check = validateExternalUrl(trimmed, 'OmniRoute URL', allowLocal);
-          if (!check.ok) {
-            res.status(400).json({
-              ok: false,
-              errorType:
-                check.errorCode === 'HTTPS_ERROR'
-                  ? 'HTTPS Xatolik'
-                  : 'Serverga ulanib bo‘lmadi',
-              message: check.message,
-            });
-            return;
-          }
-          omniRouteUrl = check.url;
-        } else {
-          omniRouteUrl = '';
-        }
-      }
-
-      const rawApiId =
-        typeof body.telegramApiId === 'string' ? body.telegramApiId.trim() : undefined;
-      if (rawApiId && !/^\d{4,12}$/.test(rawApiId)) {
-        res.status(400).json({
-          ok: false,
-          message: 'Telegram API ID faqat raqamlardan iborat bo‘lishi kerak (my.telegram.org).',
-        });
-        return;
-      }
-
-      const aiProviderMode: AiProviderMode | undefined =
-        body.aiProviderMode === 'auto' ||
-        body.aiProviderMode === 'omniroute' ||
-        body.aiProviderMode === 'gemini_pool'
-          ? body.aiProviderMode
-          : undefined;
-
-      await updateAgentSecretsForUser(userId, {
-        aiProviderMode,
-        omniRouteUrl,
-        omniRouteModel:
-          typeof body.omniRouteModel === 'string' ? body.omniRouteModel : undefined,
-        omniRouteApiKey:
-          typeof body.omniRouteApiKey === 'string' ? body.omniRouteApiKey : undefined,
-        geminiModel:
-          typeof body.geminiModel === 'string' ? body.geminiModel : undefined,
-        telegramApiId: rawApiId,
-        telegramApiHash:
-          typeof body.telegramApiHash === 'string' ? body.telegramApiHash : undefined,
-        pexelsApiKey:
-          typeof body.pexelsApiKey === 'string' ? body.pexelsApiKey : undefined,
-        clearFields: Array.isArray(body.clearFields)
-          ? body.clearFields.filter((x): x is string => typeof x === 'string')
-          : undefined,
-      });
-
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.json({ ok: true, config, syncResult: null, statusCheck: null });
+      const settings = await getGlobalSettingsForAdminApi();
+      res.json({ ok: true, readOnly: true, settings });
     } catch (error) {
       sendDbError(res, error);
     }
   });
 
-  // --- Gemini API Key Rotation Pool ---
-  app.get('/api/ai/gemini-keys', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const { userId } = await resolveAuthUser(req);
-      const keys = await listGeminiKeysPublic(userId);
-      res.json({ ok: true, keys });
-    } catch (error) {
-      sendDbError(res, error);
-    }
-  });
-
-  app.post('/api/ai/gemini-keys', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const { userId } = await resolveAuthUser(req);
-      const body = (req.body || {}) as {
-        label?: string;
-        apiKey?: string;
-        bulkKeys?: string;
-        keys?: Array<{ label?: string; apiKey: string }>;
-      };
-
-      const entries: Array<{ label?: string; apiKey: string }> = [];
-      if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
-        entries.push({ label: body.label, apiKey: body.apiKey.trim() });
-      }
-      if (typeof body.bulkKeys === 'string' && body.bulkKeys.trim()) {
-        const lines = body.bulkKeys
-          .split(/[\r\n,]+/)
-          .map((l) => l.trim())
-          .filter((l) => l.length >= 16);
-        for (const line of lines) {
-          entries.push({ apiKey: line });
-        }
-      }
-      if (Array.isArray(body.keys)) {
-        for (const k of body.keys) {
-          if (k && typeof k.apiKey === 'string' && k.apiKey.trim().length >= 16) {
-            entries.push({ label: k.label, apiKey: k.apiKey.trim() });
-          }
-        }
-      }
-
-      if (entries.length === 0) {
-        res.status(400).json({
-          ok: false,
-          message: 'Kamida 1 ta to‘g‘ri Gemini API kalitini kiriting.',
-        });
-        return;
-      }
-
-      const keys = await addGeminiKeysForUser(userId, entries.slice(0, 50));
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.json({ ok: true, keys, config, added: entries.slice(0, 50).length });
-    } catch (error) {
-      sendDbError(res, error);
-    }
-  });
-
-  app.patch('/api/ai/gemini-keys/:id', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const { userId } = await resolveAuthUser(req);
-      const keyId = Number(req.params.id);
-      if (!Number.isInteger(keyId) || keyId <= 0) {
-        res.status(400).json({ ok: false, message: 'Kalit ID noto‘g‘ri.' });
-        return;
-      }
-      const body = (req.body || {}) as {
-        label?: string;
-        enabled?: boolean;
-        resetStatus?: boolean;
-      };
-      const updated = await updateGeminiKeyForUser(userId, keyId, body);
-      if (!updated) {
-        res.status(404).json({ ok: false, message: 'Kalit topilmadi.' });
-        return;
-      }
-      const keys = await listGeminiKeysPublic(userId);
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.json({ ok: true, keys, config });
-    } catch (error) {
-      sendDbError(res, error);
-    }
-  });
-
-  app.delete('/api/ai/gemini-keys/:id', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const { userId } = await resolveAuthUser(req);
-      const keyId = Number(req.params.id);
-      if (!Number.isInteger(keyId) || keyId <= 0) {
-        res.status(400).json({ ok: false, message: 'Kalit ID noto‘g‘ri.' });
-        return;
-      }
-      await deleteGeminiKeyForUser(userId, keyId);
-      const keys = await listGeminiKeysPublic(userId);
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.json({ ok: true, keys, config });
-    } catch (error) {
-      sendDbError(res, error);
-    }
-  });
-
-  app.post('/api/ai/gemini-keys/:id/test', requireAuth, async (req: AuthRequest, res: Response) => {
+  // --- Per-User Integrations (Telegram active; Instagram & YouTube coming soon) ---
+  app.get('/api/user-integrations/me', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { userId, uid } = await resolveAuthUser(req);
-      const keyId = Number(req.params.id);
-      const allKeys = await listGeminiKeysDecrypted(userId);
-      const target = allKeys.find((k) => k.id === keyId);
-      if (!target) {
-        res.status(404).json({ ok: false, message: 'Kalit topilmadi.' });
+      const runtimeOnline = isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid);
+      const integrations = await listUserIntegrationsPublic(uid, runtimeOnline);
+      res.json({ ok: true, integrations });
+    } catch (error) {
+      sendDbError(res, error);
+    }
+  });
+
+  app.post('/api/user-integrations/me', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const { userId, uid } = await resolveAuthUser(req);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const platform =
+        typeof body.platform === 'string' ? body.platform.trim().toLowerCase() : 'telegram';
+
+      if (platform === 'instagram' || platform === 'youtube') {
+        res.status(400).json({ ok: false, message: 'Tez orada.' });
         return;
       }
-      const secrets = await getDecryptedSecretsForUser(userId, uid);
-      const result = await callSingleGeminiKey({
-        apiKey: target.apiKey,
-        model: secrets.geminiModel || 'gemini-helium',
-        systemPrompt: 'Javobing 1 ta so‘z bo‘lsin.',
-        history: [],
-        userMessage: 'Salom deb javob ber.',
-      });
-      if (result.ok) {
-        await markGeminiKeySuccess(target.id);
-      } else {
-        const isQuota =
-          result.status === 429 ||
-          result.message.toLowerCase().includes('resource_exhausted') ||
-          result.message.toLowerCase().includes('quota');
-        await markGeminiKeyFailure(
-          target.id,
-          isQuota ? 'cooldown' : 'invalid',
-          result.message,
-          isQuota ? 60 : 0
-        );
+      if (platform !== 'telegram') {
+        res.status(400).json({ ok: false, message: 'Noto‘g‘ri platforma.' });
+        return;
       }
-      const keys = await listGeminiKeysPublic(userId);
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-      res.status(result.ok ? 200 : 502).json({
-        ok: result.ok,
-        latencyMs: result.ok ? result.latencyMs : undefined,
-        reply: result.ok ? result.text : undefined,
-        message: result.ok ? `Kalit ishlayapti (${result.latencyMs} ms).` : result.message,
-        keys,
-        config,
+
+      const action =
+        typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'connect';
+
+      if (action === 'disconnect') {
+        stopTelegramBotWorker(uid);
+        await disconnectTelegramAccount(userId).catch(() => {});
+        await disconnectUserTelegramIntegration(uid);
+        const integrations = await listUserIntegrationsPublic(uid, false);
+        res.json({ ok: true, message: 'Telegram uzildi.', integrations });
+        return;
+      }
+
+      if (action === 'stop') {
+        stopTelegramBotWorker(uid);
+        await stopUserbot(userId).catch(() => {});
+        const integrations = await listUserIntegrationsPublic(uid, false);
+        res.json({ ok: true, message: 'Javlon Telegramda to‘xtatildi.', integrations });
+        return;
+      }
+
+      if (action === 'start') {
+        const stored = await getUserTelegramIntegrationDecrypted(uid);
+        if (!stored || stored.status !== 'connected') {
+          res.status(400).json({
+            ok: false,
+            message: 'Avval Telegram bot tokeni yoki sessiyasini ulang.',
+          });
+          return;
+        }
+        if (stored.mode === 'bot_token' && stored.botToken) {
+          const check = await verifyTelegramBotToken(stored.botToken);
+          if (!check.ok) {
+            res.status(400).json({ ok: false, message: check.message });
+            return;
+          }
+          await stopUserbot(userId).catch(() => {});
+          await startTelegramBotWorker({
+            uid,
+            botToken: stored.botToken,
+            botId: check.id,
+            botUsername: check.username,
+            botName: check.firstName,
+          });
+        } else {
+          stopTelegramBotWorker(uid);
+          const started = await startUserbot(userId, uid);
+          if (!started.ok) {
+            res.status(400).json({ ok: false, message: started.message });
+            return;
+          }
+        }
+        const integrations = await listUserIntegrationsPublic(
+          uid,
+          isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid)
+        );
+        res.json({ ok: true, message: 'Javlon Telegramda ishga tushirildi.', integrations });
+        return;
+      }
+
+      const mode =
+        typeof body.mode === 'string' && body.mode.trim() === 'session'
+          ? 'session'
+          : 'bot_token';
+
+      if (mode === 'bot_token') {
+        const botToken = typeof body.botToken === 'string' ? body.botToken.trim() : '';
+        if (!botToken) {
+          res.status(400).json({ ok: false, message: 'Telegram bot tokenini kiriting.' });
+          return;
+        }
+        const check = await verifyTelegramBotToken(botToken);
+        if (!check.ok) {
+          res.status(400).json({ ok: false, message: check.message });
+          return;
+        }
+        await stopUserbot(userId).catch(() => {});
+        await upsertUserTelegramIntegration({
+          uid,
+          credentials: { mode: 'bot_token', botToken },
+          accountName: check.firstName,
+          username: check.username,
+        });
+        await startTelegramBotWorker({
+          uid,
+          botToken,
+          botId: check.id,
+          botUsername: check.username,
+          botName: check.firstName,
+        });
+        const integrations = await listUserIntegrationsPublic(uid, true);
+        res.json({
+          ok: true,
+          message: `Telegram bot (${check.username || check.firstName}) ulandi. Javlon endi xabarlarga javob beradi.`,
+          integrations,
+        });
+        return;
+      }
+
+      const sessionString =
+        typeof body.sessionString === 'string' ? body.sessionString.trim() : '';
+      const apiId = typeof body.apiId === 'string' ? body.apiId.trim() : undefined;
+      const apiHash = typeof body.apiHash === 'string' ? body.apiHash.trim() : undefined;
+      if (!sessionString) {
+        res.status(400).json({ ok: false, message: 'Telegram StringSession matnini kiriting.' });
+        return;
+      }
+      if (apiId && !/^\d{4,12}$/.test(apiId)) {
+        res.status(400).json({
+          ok: false,
+          message: 'Telegram API ID faqat raqamlardan iborat bo‘lishi kerak.',
+        });
+        return;
+      }
+
+      stopTelegramBotWorker(uid);
+      const result = await connectWithStringSession({
+        userId,
+        uid,
+        sessionString,
+        apiId,
+        apiHash,
+      });
+      if (!result.ok) {
+        res.status(400).json({ ok: false, message: result.message });
+        return;
+      }
+
+      const profileState = await syncTelegramProfileLive(userId, uid).catch(() => null);
+      const accountName =
+        profileState && profileState.ok
+          ? `${profileState.profile.firstName} ${profileState.profile.lastName}`.trim()
+          : 'Telegram akkaunt';
+      const username =
+        profileState && profileState.ok ? profileState.profile.username : '';
+      const phoneMasked =
+        profileState && profileState.ok ? profileState.profile.phoneMasked : '';
+
+      await upsertUserTelegramIntegration({
+        uid,
+        credentials: {
+          mode: 'session',
+          sessionString,
+          apiId: apiId || undefined,
+          apiHash: apiHash || undefined,
+        },
+        accountName,
+        username,
+        phoneMasked,
+      });
+
+      const integrations = await listUserIntegrationsPublic(
+        uid,
+        isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid)
+      );
+      res.json({
+        ok: true,
+        message: 'Telegram akkaunt ulandi. Javlon endi xabarlarga javob beradi.',
+        integrations,
       });
     } catch (error) {
       sendDbError(res, error);
@@ -649,97 +668,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // --- AI Settings & Live Failover Test ---
-  app.get('/api/ai', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const { uid, email, displayName, picture } = await resolveAuthUser(req);
-      const state = await getDashboardStateForUser(uid, email, displayName, picture);
-      res.json({ ok: true, data: { ai: state.ai } });
-    } catch (error) {
-      sendDbError(res, error);
-    }
-  });
-
-  app.put('/api/ai', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const { userId, uid } = await resolveAuthUser(req);
-      const allowLocal = isLocalBackendAllowed(req);
-      const body = (req.body || {}) as Partial<AISettings>;
-      if (typeof body.omniRouteUrl === 'string' && body.omniRouteUrl.trim()) {
-        const check = validateExternalUrl(body.omniRouteUrl.trim(), 'OmniRoute URL', allowLocal);
-        if (!check.ok) {
-          res.status(400).json({ ok: false, message: check.message });
-          return;
-        }
-        body.omniRouteUrl = check.url;
-      }
-      if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
-        await updateAgentSecretsForUser(userId, { omniRouteApiKey: body.apiKey.trim() });
-      }
-      const ai = await saveAiForUser(uid, { ...body, apiKey: '' });
-      res.json({ ok: true, data: { ai } });
-    } catch (error) {
-      sendDbError(res, error);
-    }
-  });
-
-  app.post('/api/ai/test', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const { userId, uid } = await resolveAuthUser(req);
-      const allowLocal = isLocalBackendAllowed(req);
-      const body = (req.body || {}) as {
-        prompt?: string;
-        omniRouteUrl?: string;
-        modelName?: string;
-        apiKey?: string;
-      };
-      if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
-        await updateAgentSecretsForUser(userId, { omniRouteApiKey: body.apiKey.trim() });
-      }
-
-      const result = await generateAiReplyWithFailover({
-        userId,
-        uid,
-        systemPrompt: 'Qisqa va aniq o‘zbek tilida javob ber.',
-        history: [],
-        userMessage: (body.prompt || 'Salom! O‘zingni 1 jumlada tanishtir.').trim().slice(0, 500),
-        allowLocal,
-        overrideOmniUrl: body.omniRouteUrl || undefined,
-        overrideOmniModel: body.modelName || undefined,
-      });
-
-      const keys = await listGeminiKeysPublic(userId);
-      const config = await buildEnhancedPublicConfig(userId, isUserbotOnline(userId));
-
-      if (!result.ok) {
-        res.status(502).json({
-          ok: false,
-          message: result.message,
-          skippedAttempts: result.skippedAttempts,
-          keys,
-          config,
-        });
-        return;
-      }
-
-      res.json({
-        ok: true,
-        latencyMs: result.latencyMs,
-        data: {
-          reply: result.text,
-          provider: result.provider,
-          model: result.model,
-          keyLabel: result.keyLabel,
-          latencyMs: result.latencyMs,
-          skippedAttempts: result.skippedAttempts,
-          keys,
-          config,
-        },
-      });
-    } catch (error) {
-      sendDbError(res, error);
-    }
-  });
+  // Global AI configuration routes removed: admin writes directly to Supabase ai_settings.
 
   // --- Reactions ---
   app.get('/api/reactions', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -922,7 +851,7 @@ export function createApiApp(): express.Express {
       scout:
         'Sen "Reaksiya & Media Skauti" (Scout) — emoji reaksiyalar, qoidalar, rasm/GIF/stiker/ovoz/video media statistikasi bo‘yicha agentsan. Qiziqarli raqamlar va tendensiyalarni ko‘rsatasan.',
       sentinel:
-        'Sen "Tizim & Kalitlar Qo‘riqchisi" (Sentinel) — loglar, xatoliklar, ogohlantirishlar, Telegram ulanishi va Gemini API kalitlar pooli salomatligi bo‘yicha agentsan. Muammolar va amaliy yechimlarni darhol aytasan.',
+        'Sen "Tizim Qo‘riqchisi" (Sentinel) — loglar, xatoliklar, ogohlantirishlar va Telegram ulanishi holati bo‘yicha agentsan. Muammolar va amaliy yechimlarni darhol aytasan.',
     };
     return [
       personas[agentId],
@@ -940,15 +869,10 @@ export function createApiApp(): express.Express {
   function buildSnapshotFromReport(
     report: Awaited<ReturnType<typeof getFullReportForUser>>,
     state: Awaited<ReturnType<typeof getDashboardStateForUser>>,
-    keys: GeminiKeyItem[],
-    geminiModel: string,
     telegramOnline: boolean,
     email: string,
     telegramUsername: string
   ): AgentChatSnapshot {
-    const activeKeysCount = keys.filter((k) => k.enabled && k.status === 'active').length;
-    const cooldownKeysCount = keys.filter((k) => k.enabled && k.status === 'cooldown').length;
-    const invalidKeysCount = keys.filter((k) => k.status === 'invalid').length;
     const mediaTotal = report.mediaBreakdown.reduce((sum, item) => sum + item.count, 0);
     const rawHandle = (telegramUsername || state.profile.username || '').trim();
     const accountHandle = rawHandle
@@ -976,11 +900,11 @@ export function createApiApp(): express.Express {
       uptimeSeconds: state.status.uptimeSeconds,
       accountHandle,
       accountEmail: email,
-      geminiModel,
-      activeKeysCount,
-      cooldownKeysCount,
-      invalidKeysCount,
-      totalKeysCount: keys.length,
+      geminiModel: '',
+      activeKeysCount: 0,
+      cooldownKeysCount: 0,
+      invalidKeysCount: 0,
+      totalKeysCount: 0,
       hourlyActivity: state.status.hourlyActivity.slice(-12),
       mediaBreakdown: report.mediaBreakdown.slice(0, 8),
       topEmojis: report.reactions.topEmojis.slice(0, 8),
@@ -997,18 +921,18 @@ export function createApiApp(): express.Express {
     displayName: string;
     picture: string;
   }) {
-    const [report, state, keys, config] = await Promise.all([
+    const [report, state, config] = await Promise.all([
       getFullReportForUser(params.uid),
       getDashboardStateForUser(params.uid, params.email, params.displayName, params.picture),
-      listGeminiKeysPublic(params.userId),
-      buildEnhancedPublicConfig(params.userId, isUserbotOnline(params.userId)),
+      buildEnhancedPublicConfig(
+        params.userId,
+        isUserbotOnline(params.userId) || isTelegramBotWorkerOnline(params.uid)
+      ),
     ]);
 
     const snapshot = buildSnapshotFromReport(
       report,
       state,
-      keys,
-      config.geminiModel || 'gemini-helium',
       config.telegramRuntimeOnline,
       params.email,
       config.telegramUsername
@@ -1057,11 +981,6 @@ export function createApiApp(): express.Express {
       .reverse()
       .map((l) => `- [${l.timestamp}] ${l.level} (${l.module}): ${l.message.slice(0, 160)}`);
 
-    const keyLines = keys.map(
-      (k) =>
-        `- ${k.label} (${k.keyMask}): holat=${k.status}, yoqilgan=${k.enabled ? 'ha' : 'yo‘q'}, muvaffaqiyat=${k.successCount}, xato=${k.errorCount}${k.lastError ? `, oxirgi xato: ${k.lastError.slice(0, 90)}` : ''}${k.lastUsedAt ? `, oxirgi ishlatilgan: ${k.lastUsedAt}` : ''}`
-    );
-
     const mediaLines = report.mediaBreakdown.map((m) => `- ${m.label}: ${m.count}`);
     const topEmojiLines = report.reactions.topEmojis.map((e) => `${e.emoji} (${e.count})`);
 
@@ -1096,329 +1015,12 @@ export function createApiApp(): express.Express {
       '',
       'So‘nggi log yozuvlari:',
       latestLogs.length > 0 ? latestLogs.join('\n') : '- loglar bo‘sh',
-      '',
-      `Gemini API kalitlar pooli (model: ${config.geminiModel || 'gemini-helium'}, jami ${keys.length} ta, faol ${snapshot.activeKeysCount} ta, kutishda ${snapshot.cooldownKeysCount} ta, yaroqsiz ${snapshot.invalidKeysCount} ta):`,
-      keyLines.length > 0 ? keyLines.join('\n') : '- foydalanuvchi kalit qo‘shmagan (server GEMINI_API_KEY fallback ishlatiladi)',
     ].join('\n');
 
-    return { contextText, keys, snapshot };
+    return { contextText, snapshot };
   }
 
-  function readPublicSslMode(): 'auto' | 'require' | 'disable' {
-    const raw = (process.env['SQL_SSL'] || '').trim().toLowerCase();
-    if (raw === 'true' || raw === '1' || raw === 'require') return 'require';
-    if (raw === 'false' || raw === '0' || raw === 'disable') return 'disable';
-    return 'auto';
-  }
-
-  function parseDatabaseInputFromBody(body: Record<string, unknown>) {
-    const rawConnectionString =
-      typeof body.connectionString === 'string' ? body.connectionString.trim() : '';
-
-    let host = typeof body.host === 'string' ? body.host.trim() : '';
-    let port = Number(body.port || 5432);
-    let database = typeof body.dbName === 'string' ? body.dbName.trim() : '';
-    let user = typeof body.user === 'string' ? body.user.trim() : '';
-    let password = typeof body.password === 'string' ? body.password : '';
-    const rawSsl = typeof body.sslMode === 'string' ? body.sslMode : 'auto';
-    let sslMode: 'auto' | 'require' | 'disable' =
-      rawSsl === 'require' || rawSsl === 'disable' ? rawSsl : 'auto';
-    const supabaseUrl =
-      typeof body.supabaseUrl === 'string' ? body.supabaseUrl.trim().slice(0, 300) : '';
-
-    if (rawConnectionString) {
-      let parsed: URL | null = null;
-      try {
-        parsed = new URL(rawConnectionString);
-      } catch {
-        // Fallback parser for passwords containing unencoded characters like $()_
-        const m = rawConnectionString.match(
-          /^postgres(?:ql)?:\/\/([^:@/]+):(.*)@([^:@/?]+)(?::(\d+))?\/([^?]+)/i
-        );
-        if (m) {
-          user = decodeURIComponent(m[1]);
-          password = m[2];
-          host = m[3];
-          port = m[4] ? Number(m[4]) : 5432;
-          database = m[5];
-          if (sslMode === 'auto' && /sslmode=require/i.test(rawConnectionString)) {
-            sslMode = 'require';
-          }
-        }
-      }
-      if (parsed) {
-        if (!/^postgres(ql)?:$/i.test(parsed.protocol)) {
-          return { error: 'Connection string postgresql:// bilan boshlanishi kerak.' };
-        }
-        host = parsed.hostname;
-        port = parsed.port ? Number(parsed.port) : 5432;
-        database = parsed.pathname.replace(/^\/+/, '') || 'postgres';
-        user = decodeURIComponent(parsed.username || 'postgres');
-        if (parsed.password) {
-          password = decodeURIComponent(parsed.password);
-        }
-        if (sslMode === 'auto') {
-          const uriSsl = (parsed.searchParams.get('sslmode') || '').toLowerCase();
-          if (
-            uriSsl === 'require' ||
-            uriSsl === 'verify-ca' ||
-            uriSsl === 'verify-full' ||
-            host.toLowerCase().includes('.pooler.supabase.com') ||
-            host.toLowerCase().includes('.supabase.co') ||
-            host.toLowerCase().includes('.neon.tech')
-          ) {
-            sslMode = 'require';
-          } else if (uriSsl === 'disable') {
-            sslMode = 'disable';
-          }
-        }
-      }
-    }
-
-    if (!password && host) {
-      const dbCfg = getServerConfig().db;
-      if (host === dbCfg.host) {
-        password = dbCfg.password;
-      } else if (dbCfg.databaseUrl) {
-        try {
-          const envUrl = new URL(dbCfg.databaseUrl);
-          if (host === envUrl.hostname && envUrl.password) {
-            password = decodeURIComponent(envUrl.password);
-          }
-        } catch {
-          // ignore unparseable env DATABASE_URL
-        }
-      }
-    }
-
-    if (!host || !database || !user) {
-      return { error: 'Host, Database nomi va Foydalanuvchi maydonlari majburiy.' };
-    }
-    if (/[\r\n\0\s]/.test(host) || host.length > 255) {
-      return { error: 'Host manzili noto‘g‘ri.' };
-    }
-    if (!Number.isFinite(port) || port < 1 || port > 65535) {
-      return { error: 'Port 1 dan 65535 gacha bo‘lishi kerak.' };
-    }
-    if (/[\r\n\0]/.test(database) || database.length > 128) {
-      return { error: 'Database nomi noto‘g‘ri.' };
-    }
-    if (/[\r\n\0]/.test(user) || user.length > 128) {
-      return { error: 'Foydalanuvchi nomi noto‘g‘ri.' };
-    }
-    if (/[\r\n\0]/.test(password) || password.length > 512) {
-      return { error: 'Parol formati noto‘g‘ri.' };
-    }
-    if (supabaseUrl && !/^https:\/\/[a-z0-9.-]+\/?$/i.test(supabaseUrl)) {
-      return { error: 'Supabase URL https:// bilan boshlanishi kerak.' };
-    }
-
-    return {
-      input: { host, port, database, user, password, sslMode },
-      supabaseUrl,
-    };
-  }
-
-  async function buildDatabaseConfigPublic() {
-    const serverCfg = getServerConfig();
-    let host = serverCfg.db.host;
-    let port = serverCfg.db.port;
-    let dbName = serverCfg.db.database;
-    let user = serverCfg.db.user;
-    let hasPassword = Boolean(serverCfg.db.password);
-    const rawDatabaseUrl = serverCfg.db.databaseUrl;
-    if (rawDatabaseUrl) {
-      try {
-        const parsed = new URL(rawDatabaseUrl);
-        if (!process.env['SQL_HOST'] && parsed.hostname) host = parsed.hostname;
-        if (!process.env['SQL_PORT'] && parsed.port) port = Number(parsed.port);
-        if (!process.env['SQL_DB_NAME'] && parsed.pathname.length > 1) {
-          dbName = decodeURIComponent(parsed.pathname.slice(1));
-        }
-        if (!process.env['SQL_USER'] && parsed.username) user = decodeURIComponent(parsed.username);
-        if (!hasPassword && parsed.password) hasPassword = true;
-      } catch {
-        // ignore unparseable URL when extracting display metadata
-      }
-    }
-    const sslMode = readPublicSslMode();
-    const supabaseUrl = serverCfg.supabase.url;
-
-    if (!isDatabaseConfigured) {
-      return {
-        configured: false,
-        connected: false,
-        host,
-        port: Number.isFinite(port) && port > 0 ? port : 5432,
-        dbName,
-        user,
-        hasPassword,
-        sslMode,
-        supabaseUrl,
-        tables: [],
-      };
-    }
-
-    const pool = createPool();
-    if (!pool) {
-      return {
-        configured: false,
-        connected: false,
-        host,
-        port: Number.isFinite(port) && port > 0 ? port : 5432,
-        dbName,
-        user,
-        hasPassword,
-        sslMode,
-        supabaseUrl,
-        tables: [],
-      };
-    }
-
-    const probe = await probeDatabasePool(pool);
-    return {
-      configured: true,
-      connected: probe.ok,
-      host,
-      port: Number.isFinite(port) && port > 0 ? port : 5432,
-      dbName: probe.database || dbName,
-      user: probe.user || user,
-      hasPassword,
-      sslMode,
-      supabaseUrl,
-      latencyMs: probe.latencyMs,
-      version: probe.version,
-      tableCount: probe.tableCount ?? 0,
-      tables: probe.tables ?? [],
-      errorMessage: probe.ok ? undefined : probe.message,
-    };
-  }
-
-  app.get('/api/database/config', requireAuth, async (_req: AuthRequest, res: Response) => {
-    try {
-      const data = await buildDatabaseConfigPublic();
-      res.json({ ok: true, data });
-    } catch (error) {
-      sendDbError(res, error);
-    }
-  });
-
-  app.post('/api/database/test', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const body = (req.body || {}) as Record<string, unknown>;
-      const parsed = parseDatabaseInputFromBody(body);
-      if ('error' in parsed) {
-        res.status(400).json({ ok: false, message: parsed.error });
-        return;
-      }
-      const probe = await testDatabaseConnection(parsed.input);
-      res.json({ ok: true, data: probe });
-    } catch (error) {
-      res.status(500).json({
-        ok: false,
-        message: error instanceof Error ? error.message : 'Ulanishni tekshirib bo‘lmadi.',
-      });
-    }
-  });
-
-  app.post('/api/database/save', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const body = (req.body || {}) as Record<string, unknown>;
-      const parsed = parseDatabaseInputFromBody(body);
-      if ('error' in parsed) {
-        res.status(400).json({ ok: false, message: parsed.error });
-        return;
-      }
-
-      const { input, supabaseUrl } = parsed;
-      const tempPool = buildPoolFromInput(input);
-      try {
-        const probe = await probeDatabasePool(tempPool);
-        if (!probe.ok) {
-          res.status(400).json({
-            ok: false,
-            message: `Bazaga ulanib bo‘lmadi: ${probe.message || 'Noma’lum xato'}`,
-          });
-          return;
-        }
-        await ensureDatabaseSchemaOnPool(tempPool);
-      } finally {
-        try {
-          await tempPool.end();
-        } catch {
-          // ignore close error
-        }
-      }
-
-      const sslValue =
-        input.sslMode === 'require'
-          ? 'true'
-          : input.sslMode === 'disable'
-            ? 'false'
-            : '';
-
-      if (isReadOnlyRuntime()) {
-        res.status(400).json({
-          ok: false,
-          message: 'Serverless muhitida .env fayliga yozib bo‘lmaydi. O‘zgaruvchilarni Vercel Dashboard → Settings → Environment Variables bo‘limiga kiriting.',
-        });
-        return;
-      }
-
-      upsertEnvFile({
-        DATABASE_URL: '',
-        SQL_HOST: input.host,
-        SQL_PORT: String(input.port),
-        SQL_DB_NAME: input.database,
-        SQL_USER: input.user,
-        SQL_PASSWORD: input.password,
-        SQL_SSL: sslValue,
-        SQL_ADMIN_USER: input.user,
-        SQL_ADMIN_PASSWORD: input.password,
-        ...(supabaseUrl ? { SUPABASE_URL: supabaseUrl } : {}),
-      });
-
-      await reconfigureDatabasePool();
-      const data = await buildDatabaseConfigPublic();
-      res.json({
-        ok: true,
-        message: 'Database muvaffaqiyatli ulandi va barcha jadvallar tayyorlandi.',
-        data,
-      });
-    } catch (error) {
-      res.status(500).json({
-        ok: false,
-        message:
-          error instanceof Error ? error.message : 'Database sozlamalarini saqlab bo‘lmadi.',
-      });
-    }
-  });
-
-  app.post('/api/database/init-schema', requireAuth, async (_req: AuthRequest, res: Response) => {
-    try {
-      const pool = createPool();
-      if (!pool) {
-        res.status(400).json({
-          ok: false,
-          message: 'Avval Database ulanishini sozlang va saqlang.',
-        });
-        return;
-      }
-      await ensureDatabaseSchemaOnPool(pool);
-      const data = await buildDatabaseConfigPublic();
-      res.json({
-        ok: true,
-        message: 'Barcha 10 ta jadval va RLS qoidalari tekshirildi hamda tayyorlandi.',
-        data,
-      });
-    } catch (error) {
-      res.status(500).json({
-        ok: false,
-        message:
-          error instanceof Error ? error.message : 'Jadvallarni yaratib bo‘lmadi.',
-      });
-    }
-  });
+  // Database admin routes removed: external admin panel manages Supabase PostgreSQL directly.
 
   app.put('/api/ui-prefs', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
@@ -1475,14 +1077,14 @@ export function createApiApp(): express.Express {
   app.get('/api/agent-chat/context', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { userId, uid, email, displayName, picture } = await resolveAuthUser(req);
-      const { keys, snapshot } = await buildLiveAgentContext({
+      const { snapshot } = await buildLiveAgentContext({
         userId,
         uid,
         email,
         displayName,
         picture,
       });
-      res.json({ ok: true, data: { keys, snapshot } });
+      res.json({ ok: true, data: { keys: [], snapshot } });
     } catch (error) {
       sendDbError(res, error);
     }
@@ -1589,17 +1191,17 @@ export function createApiApp(): express.Express {
         maxTokens: 1500,
       });
 
-      const [updatedKeys, updatedReport, updatedState, updatedConfig] = await Promise.all([
-        listGeminiKeysPublic(userId),
+      const [updatedReport, updatedState, updatedConfig] = await Promise.all([
         getFullReportForUser(uid),
         getDashboardStateForUser(uid, email, displayName, picture),
-        buildEnhancedPublicConfig(userId, isUserbotOnline(userId)),
+        buildEnhancedPublicConfig(
+          userId,
+          isUserbotOnline(userId) || isTelegramBotWorkerOnline(uid)
+        ),
       ]);
       const updatedSnapshot = buildSnapshotFromReport(
         updatedReport,
         updatedState,
-        updatedKeys,
-        updatedConfig.geminiModel || 'gemini-helium',
         updatedConfig.telegramRuntimeOnline,
         email,
         updatedConfig.telegramUsername
@@ -1628,15 +1230,13 @@ export function createApiApp(): express.Express {
           text: aiResult.message,
           timestamp: nowLabel,
           agentId: activeAgent,
-          skippedAttempts: aiResult.skippedAttempts,
           isError: true,
         });
         res.status(502).json({
           ok: false,
           message: aiResult.message,
           agentId: activeAgent,
-          skippedAttempts: aiResult.skippedAttempts,
-          keys: updatedKeys,
+          keys: [],
           snapshot: updatedSnapshot,
         });
         return;
@@ -1648,11 +1248,7 @@ export function createApiApp(): express.Express {
         text: aiResult.text,
         timestamp: nowLabel,
         agentId: activeAgent,
-        provider: aiResult.provider,
-        model: aiResult.model,
-        keyLabel: aiResult.keyLabel,
         latencyMs: aiResult.latencyMs,
-        skippedAttempts: aiResult.skippedAttempts,
       });
 
       res.json({
@@ -1661,12 +1257,8 @@ export function createApiApp(): express.Express {
         data: {
           reply: aiResult.text,
           agentId: activeAgent,
-          provider: aiResult.provider,
-          model: aiResult.model,
-          keyLabel: aiResult.keyLabel,
           latencyMs: aiResult.latencyMs,
-          skippedAttempts: aiResult.skippedAttempts,
-          keys: updatedKeys,
+          keys: [],
           snapshot: updatedSnapshot,
         },
       });
@@ -1831,18 +1423,13 @@ export function createApiApp(): express.Express {
         text: aiResult.text,
         timestamp: nowLabel,
         agentId: activeAgent,
-        provider: aiResult.provider,
-        model: aiResult.model,
-        keyLabel: aiResult.keyLabel,
         latencyMs: aiResult.latencyMs,
-        skippedAttempts: aiResult.skippedAttempts,
       }).catch(() => {});
 
       sendEvent('done', {
         reply: aiResult.text,
         agentId: activeAgent,
         latencyMs: aiResult.latencyMs,
-        model: aiResult.model,
       });
       if (!res.writableEnded) res.end();
     } catch (error) {
@@ -1896,7 +1483,7 @@ export function createApiApp(): express.Express {
       });
 
       if (!streamRes.ok) {
-        sendEvent('error', { message: streamRes.message });
+        sendEvent('error', { status: streamRes.status, message: streamRes.message });
       } else {
         sendEvent('done', {
           voice: streamRes.voice,
@@ -1917,6 +1504,7 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // STT is removed; voice output uses Gemini TTS (uz-UZ) or silent mode (no browser tr-TR TTS).
   const parseTtsAgentAndVoice = (body: Record<string, unknown>) => {
     const rawAgent = typeof body.agentId === 'string' ? body.agentId.trim() : 'commander';
     const agentId: AgentPersonaId =
@@ -2013,7 +1601,6 @@ export function createApiApp(): express.Express {
           code: result.code,
           retryable: result.retryable,
           message: result.message,
-          model: result.model,
           normalizedText: result.normalizedText,
         });
         return;
@@ -2024,11 +1611,9 @@ export function createApiApp(): express.Express {
         data: {
           audioBase64: result.audioBase64,
           mimeType: result.mimeType,
-          model: result.model,
           voice: result.voice,
           normalizedText: result.normalizedText,
           style: result.style,
-          keyLabel: result.keyLabel,
           latencyMs: result.latencyMs,
           cacheHit: result.cacheHit,
           splitParts: result.splitParts,
@@ -2139,7 +1724,6 @@ export function createApiApp(): express.Express {
             audioBase64: result.audioBase64,
             mimeType: result.mimeType,
             voice: result.voice,
-            model: result.model,
             latencyMs: result.latencyMs,
             cacheHit: result.cacheHit,
             splitParts: result.splitParts,
@@ -2211,7 +1795,6 @@ export function createApiApp(): express.Express {
             code: result.code,
             retryable: result.retryable,
             message: result.message,
-            model: result.model,
             normalizedText: result.normalizedText,
           });
           return;
@@ -2222,11 +1805,9 @@ export function createApiApp(): express.Express {
           data: {
             audioBase64: result.audioBase64,
             mimeType: result.mimeType,
-            model: result.model,
             voice: result.voice,
             normalizedText: result.normalizedText,
             style: result.style,
-            keyLabel: result.keyLabel,
             latencyMs: result.latencyMs,
             cacheHit: result.cacheHit,
             splitParts: result.splitParts,

@@ -106,10 +106,23 @@ export interface OfficeSettings {
   language: SupportedLang;
   city: string;
   fpsTarget: 30 | 60;
-  ttsEngine: 'auto' | 'browser';
+  lowQuality: boolean;
+  ttsEngine: 'gemini' | 'off';
   autoSpeakReply: boolean;
   officeActive: boolean;
   visualMode: 'photoreal' | 'threejs';
+}
+
+function detectLowPowerDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const isNarrow = window.innerWidth < 900;
+    const cores = navigator.hardwareConcurrency || 4;
+    const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+    return isNarrow || cores <= 4 || (typeof mem === 'number' && mem <= 4);
+  } catch {
+    return false;
+  }
 }
 
 export const INITIAL_EMPLOYEES: VirtualEmployee[] = [
@@ -119,7 +132,7 @@ export const INITIAL_EMPLOYEES: VirtualEmployee[] = [
     name: 'Javlon',
     role: 'Rahbar',
     statusKind: 'working',
-    statusLabel: 'Ishlamoqda',
+    statusLabel: 'Faol',
     iconKind: 'wave',
     avatar: javlonAvatar,
     personality:
@@ -151,16 +164,16 @@ export const INITIAL_EMPLOYEES: VirtualEmployee[] = [
     personaId: 'analyst',
     name: 'Madina',
     role: 'Analitik',
-    statusKind: 'computer',
-    statusLabel: 'Ofisda ishlamoqda',
+    statusKind: 'waiting',
+    statusLabel: 'Passiv (ofisda)',
     iconKind: 'monitor',
     avatar: madinaAvatar,
     personality:
       'Ziyrak, sinchkov, raqamlar va ma’lumotlar bilan aniq ishlaydigan biznes tahlilchi.',
     systemPrompt:
       'Sen AGENT kompaniyasining biznes analitigi Madinasan. Foydalanuvchi — kompaniya egasi (Xo‘jayin). Ma’lumotlar, statistika, konversiya va hisobotlar bo‘yicha aniq va lo‘nda sof o‘zbek tilida javob ber.',
-    voiceName: 'Kore',
-    voicePitch: 1.06,
+    voiceName: 'Zephyr',
+    voicePitch: 1.0,
     voiceRate: 1.0,
     gender: 'female',
     outfit: 'blouse',
@@ -183,8 +196,8 @@ export const INITIAL_EMPLOYEES: VirtualEmployee[] = [
     personaId: 'sentinel',
     name: 'Sardor',
     role: 'Dasturchi',
-    statusKind: 'computer',
-    statusLabel: 'Ofisda ishlamoqda',
+    statusKind: 'waiting',
+    statusLabel: 'Passiv (ofisda)',
     iconKind: 'code',
     avatar: sardorAvatar,
     personality:
@@ -215,8 +228,8 @@ export const INITIAL_EMPLOYEES: VirtualEmployee[] = [
     personaId: 'scout',
     name: 'Aziz',
     role: 'Marketing',
-    statusKind: 'computer',
-    statusLabel: 'Ofisda ishlamoqda',
+    statusKind: 'waiting',
+    statusLabel: 'Passiv (ofisda)',
     iconKind: 'megaphone',
     avatar: azizAvatar,
     personality:
@@ -302,8 +315,9 @@ export const INITIAL_COLLOQUIES: ColleagueDialogue[] = [
 export const DEFAULT_SETTINGS: OfficeSettings = {
   language: 'uz',
   city: 'Toshkent',
-  fpsTarget: 60,
-  ttsEngine: 'auto',
+  fpsTarget: 30,
+  lowQuality: detectLowPowerDevice(),
+  ttsEngine: 'gemini',
   autoSpeakReply: true,
   officeActive: true,
   visualMode: 'threejs',

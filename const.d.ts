@@ -60,6 +60,9 @@ export interface ServerConfig {
     pexelsApiKey: string;
     secretsEncryptionKey: string;
   };
+  admin: {
+    apiToken: string;
+  };
 }
 
 export declare function getServerConfig(): ServerConfig;
