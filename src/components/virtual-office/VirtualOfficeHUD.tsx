@@ -13,9 +13,12 @@ import {
   CloudSun,
   Code2,
   History,
+  Loader2,
   Maximize2,
   Megaphone,
   MessageSquare,
+  Mic,
+  MicOff,
   Minimize2,
   Monitor,
   Send,
@@ -54,6 +57,7 @@ export interface VirtualOfficeHUDProps {
   settings: OfficeSettings;
   isFullscreen: boolean;
   isListening: boolean;
+  isTranscribing: boolean;
   isSpeaking: boolean;
   voicePopupOpen: boolean;
   voiceHeadline: string;
@@ -64,6 +68,7 @@ export interface VirtualOfficeHUDProps {
   activeDock: DockSection;
   onQuickDraftChange: (v: string) => void;
   onQuickSend: () => void;
+  onToggleMic: () => void;
   onToggleOfficeActive: () => void;
   onSelectEmployee: (id: string) => void;
   onToggleTask: (id: string) => void;
@@ -186,6 +191,7 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
   settings,
   isFullscreen,
   isListening,
+  isTranscribing,
   isSpeaking,
   voicePopupOpen,
   voiceHeadline,
@@ -196,6 +202,7 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
   activeDock,
   onQuickDraftChange,
   onQuickSend,
+  onToggleMic,
   onToggleOfficeActive,
   onSelectEmployee,
   onToggleTask,
@@ -499,33 +506,56 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
               </button>
             </div>
 
-            {/* Agent status header + message text (text-only chat, no STT/mic) */}
+            {/* Agent status header + message text + voice STT control */}
             <div className="flex items-center gap-3">
-              <div
-                className={`relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full border text-white ${
-                  isSpeaking
-                    ? 'border-sky-300/80 bg-gradient-to-br from-sky-400 to-blue-600 shadow-[0_0_24px_rgba(56,189,248,0.75)]'
-                    : 'border-white/20 bg-blue-500/25'
+              <button
+                type="button"
+                onClick={onToggleMic}
+                disabled={isTranscribing || sendingAi}
+                title={
+                  isListening
+                    ? 'Yozishni to‘xtatish va yuborish'
+                    : isTranscribing
+                      ? 'Ovoz matnga aylantirilmoqda...'
+                      : `${activeEmp.name}ga ovozli gapirish`
+                }
+                aria-label={
+                  isListening
+                    ? 'Mikrofonni to‘xtatish'
+                    : `${activeEmp.name}ga ovozli xabar yuborish`
+                }
+                className={`relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full border text-white transition active:scale-95 disabled:opacity-60 ${
+                  isListening
+                    ? 'border-rose-300/90 bg-gradient-to-br from-rose-500 to-red-600 shadow-[0_0_24px_rgba(244,63,94,0.8)]'
+                    : isTranscribing
+                      ? 'border-amber-300/80 bg-gradient-to-br from-amber-500 to-orange-600 shadow-[0_0_20px_rgba(245,158,11,0.65)]'
+                      : isSpeaking
+                        ? 'border-sky-300/80 bg-gradient-to-br from-sky-400 to-blue-600 shadow-[0_0_24px_rgba(56,189,248,0.75)]'
+                        : 'border-white/20 bg-blue-500/25 hover:border-blue-300/60 hover:bg-blue-500/40'
                 }`}
               >
-                {isSpeaking ? (
+                {isTranscribing ? (
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                ) : isListening ? (
+                  <MicOff className="h-5 w-5 animate-pulse" />
+                ) : isSpeaking ? (
                   <Volume2 className="h-5 w-5 animate-pulse" />
                 ) : (
-                  <MessageSquare className="h-5 w-5 text-sky-200" />
+                  <Mic className="h-5 w-5 text-sky-100" />
                 )}
-              </div>
+              </button>
 
               <div className="min-w-0 flex-1">
                 <p className="font-display text-[17px] font-bold leading-snug text-white">
                   {voiceHeadline}
                 </p>
                 <p className="line-clamp-3 text-[12.5px] text-slate-200/85">
-                  {voiceSubtitle || `${activeEmp.name} bilan matnli chat`}
+                  {voiceSubtitle || `${activeEmp.name} bilan ovozli yoki matnli chat`}
                 </p>
               </div>
             </div>
 
-            {/* Direct text chat composer */}
+            {/* Direct text + voice chat composer */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -533,20 +563,44 @@ export const VirtualOfficeHUD: React.FC<VirtualOfficeHUDProps> = ({
               }}
               className="mt-3 flex items-center gap-2 border-t border-white/10 pt-2.5"
             >
+              <button
+                type="button"
+                onClick={onToggleMic}
+                disabled={isTranscribing || sendingAi}
+                title={isListening ? 'To‘xtatish va yuborish' : 'Ovozli xabar (ElevenLabs STT)'}
+                aria-label={isListening ? 'Ovoz yozishni to‘xtatish' : 'Ovozli xabar yozish'}
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-45 ${
+                  isListening
+                    ? 'border-rose-400/70 bg-rose-500 text-white shadow-[0_0_16px_rgba(244,63,94,0.6)]'
+                    : isTranscribing
+                      ? 'border-amber-400/60 bg-amber-500/25 text-amber-200'
+                      : 'border-white/15 bg-white/10 text-sky-200 hover:bg-white/20 hover:text-white'
+                }`}
+              >
+                {isTranscribing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : isListening ? (
+                  <MicOff className="h-4 w-4" />
+                ) : (
+                  <Mic className="h-4 w-4" />
+                )}
+              </button>
               <input
                 type="text"
                 value={quickDraft}
                 onChange={(e) => onQuickDraftChange(e.target.value)}
                 placeholder={
-                  activeEmp.telegramActive
-                    ? `${activeEmp.name}ga xabar yozing...`
-                    : `${activeEmp.name} passiv (ofisda) — Javlonga yozing`
+                  isListening
+                    ? 'Gapiring... tugatgach mikrofonni qayta bosing'
+                    : isTranscribing
+                      ? 'Ovoz matnga aylantirilmoqda...'
+                      : `${activeEmp.name}ga yozing yoki mikrofonni bosing...`
                 }
                 className="h-9 flex-1 rounded-xl border border-white/15 bg-black/30 px-3 text-[12.5px] text-white placeholder:text-slate-400 focus:border-blue-400/70 focus:outline-none"
               />
               <button
                 type="submit"
-                disabled={sendingAi || !quickDraft.trim()}
+                disabled={sendingAi || isTranscribing || !quickDraft.trim()}
                 aria-label="Yuborish"
                 className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-500 text-white transition hover:bg-blue-400 disabled:opacity-45"
               >

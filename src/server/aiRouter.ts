@@ -609,3 +609,20 @@ export async function streamAiReplyWithFailover(options: {
   };
 }
 
+/**
+ * Unified Speech-to-Text router for all 4 agents (Javlon, Madina, Sardor, Aziz).
+ * Uses ElevenLabs STT (`scribe_v1`, key loaded dynamically from DB) as primary,
+ * with automatic silent fallback to Gemini STT (`stt` scope).
+ */
+export async function transcribeSpeechWithFailover(options: {
+  userId: number;
+  audioBuffer: Buffer;
+  mimeType: string;
+  fileName?: string;
+  language?: string;
+  signal?: AbortSignal;
+}) {
+  const { transcribeSpeechWithFallback } = await import('./elevenLabsStt.ts');
+  return transcribeSpeechWithFallback(options);
+}
+

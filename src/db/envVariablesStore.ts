@@ -30,6 +30,8 @@ export const MANAGED_DB_ENV_DEFINITIONS: readonly EnvVarDefinition[] = [
   { key: 'BREVO_SENDER_EMAIL', label: 'Brevo Sender Email', category: 'email', isSecret: false, description: 'Yuboruvchi email manzili' },
   { key: 'BREVO_SENDER_NAME', label: 'Brevo Sender Name', category: 'email', isSecret: false, description: 'Yuboruvchi nomi' },
   { key: 'GEMINI_API_KEY', label: 'Gemini API Key', category: 'ai', isSecret: true, description: 'Zaxira Gemini API kaliti' },
+  { key: 'ELEVENLABS_API_KEY', label: 'ElevenLabs API Key', category: 'ai', isSecret: true, description: 'ElevenLabs Speech-to-Text (scribe_v1) API kaliti' },
+  { key: 'ELEVENLABS_STT_MODEL', label: 'ElevenLabs STT Model', category: 'ai', isSecret: false, description: 'ElevenLabs STT modeli (standart: scribe_v1)' },
   { key: 'OMNIROUTE_URL', label: 'OmniRoute URL', category: 'ai', isSecret: false, description: 'OmniRoute bazaviy URL manzili' },
   { key: 'OMNIROUTE_MODEL', label: 'OmniRoute Model', category: 'ai', isSecret: false, description: 'Standart OmniRoute model nomi' },
   { key: 'OMNIROUTE_API_KEY', label: 'OmniRoute API Key', category: 'ai', isSecret: true, description: 'OmniRoute API kaliti' },

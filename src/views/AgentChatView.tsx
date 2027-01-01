@@ -11,6 +11,7 @@ import {
   fetchVirtualOfficeBootstrap,
   sendAgentChatMessage,
   streamAgentChatMessage,
+  transcribeAgentSpeech,
   updateOfficeTask,
   updateVirtualOfficeAgent,
 } from '../services/api';
@@ -195,6 +196,8 @@ export function AgentChatView({
   const [quickDraft, setQuickDraft] = useState('');
   const [sendingAi, setSendingAi] = useState(false);
 
+  const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [speakingLevel, setSpeakingLevel] = useState(0);
@@ -232,6 +235,15 @@ export function AgentChatView({
   const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsStopRef = useRef<(() => void) | null>(null);
   const lastTtsRef = useRef<{ employee: VirtualEmployee; text: string } | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
+  const micLevelRafRef = useRef<number>(0);
+  const micAutoStopTimerRef = useRef<number | null>(null);
+  const micChunksRef = useRef<Blob[]>([]);
+  const micShouldTranscribeRef = useRef<boolean>(false);
+  const micTargetEmpIdRef = useRef<string>('javlon');
+  const handleSendRef = useRef<((empId: string, rawText: string, source?: 'voice' | 'text') => Promise<void>) | null>(null);
   const employeesRef = useRef(employees);
   const settingsRef = useRef(settings);
   const messagesRef = useRef(messages);
@@ -510,14 +522,228 @@ export function AgentChatView({
     [onNotify, pushNotification, stopSpeaking]
   );
 
-  // Stop audio playback immediately when switching away from 3D Ofis
+  const cleanupMicResources = useCallback(() => {
+    if (micAutoStopTimerRef.current !== null) {
+      window.clearTimeout(micAutoStopTimerRef.current);
+      micAutoStopTimerRef.current = null;
+    }
+    if (micLevelRafRef.current) {
+      cancelAnimationFrame(micLevelRafRef.current);
+      micLevelRafRef.current = 0;
+    }
+    if (micAudioCtxRef.current) {
+      void micAudioCtxRef.current.close().catch(() => {});
+      micAudioCtxRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+    setAudioLevel(0);
+  }, []);
+
+  const stopMicRecording = useCallback(
+    (shouldTranscribe: boolean) => {
+      micShouldTranscribeRef.current = shouldTranscribe;
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          cleanupMicResources();
+          setIsListening(false);
+        }
+      } else {
+        cleanupMicResources();
+        setIsListening(false);
+      }
+    },
+    [cleanupMicResources]
+  );
+
+  const handleToggleMic = useCallback(async () => {
+    markUserInteracted();
+    unlockAudioPlayback();
+
+    if (isListening) {
+      stopMicRecording(true);
+      return;
+    }
+    if (isTranscribing || sendingAi) return;
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      onNotify?.('error', 'Brauzeringiz mikrofon yozishni qo‘llab-quvvatlamaydi.');
+      return;
+    }
+
+    stopSpeaking();
+    const targetEmp =
+      employeesRef.current.find((e) => e.id === activeEmployeeId) ?? employeesRef.current[0];
+    if (!targetEmp) return;
+    micTargetEmpIdRef.current = targetEmp.id;
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      mediaStreamRef.current = stream;
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      const chosenMime = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      micChunksRef.current = [];
+      micShouldTranscribeRef.current = true;
+      mediaRecorderRef.current = recorder;
+
+      // Live audio level meter for HUD waveform animation
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioCtx();
+        micAudioCtxRef.current = ctx;
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        const freq = new Uint8Array(analyser.frequencyBinCount);
+        const pumpLevel = () => {
+          analyser.getByteFrequencyData(freq);
+          let sum = 0;
+          for (let i = 0; i < freq.length; i++) sum += freq[i];
+          const norm = Math.min(1, sum / (freq.length * 90));
+          setAudioLevel(norm);
+          micLevelRafRef.current = requestAnimationFrame(pumpLevel);
+        };
+        micLevelRafRef.current = requestAnimationFrame(pumpLevel);
+      } catch {
+        // Waveform animation is optional if AudioContext is unavailable
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          micChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const shouldTranscribe = micShouldTranscribeRef.current;
+        const chunks = micChunksRef.current.slice();
+        const empId = micTargetEmpIdRef.current;
+        const recMime = recorder.mimeType || chosenMime || 'audio/webm';
+        micChunksRef.current = [];
+        mediaRecorderRef.current = null;
+        cleanupMicResources();
+        setIsListening(false);
+
+        if (!shouldTranscribe || chunks.length === 0) return;
+
+        const emp = employeesRef.current.find((e) => e.id === empId) ?? employeesRef.current[0];
+        if (!emp) return;
+
+        const blob = new Blob(chunks, { type: recMime });
+        if (blob.size < 250) {
+          setVoiceSubtitle('Ovoz juda qisqa — qayta urinib ko‘ring.');
+          return;
+        }
+
+        setIsTranscribing(true);
+        setVoiceHeadline(`${emp.name}:`);
+        setVoiceSubtitle('Ovoz matnga aylantirilmoqda...');
+
+        try {
+          const base64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              const result = typeof reader.result === 'string' ? reader.result : '';
+              const commaIdx = result.indexOf(',');
+              resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+            };
+            reader.onerror = () => reject(new Error('Audio o‘qishda xatolik'));
+            reader.readAsDataURL(blob);
+          });
+
+          const ext = recMime.includes('mp4') ? 'm4a' : recMime.includes('ogg') ? 'ogg' : 'webm';
+          const sttRes = await transcribeAgentSpeech({
+            audioBase64: base64,
+            mimeType: recMime.split(';')[0] || 'audio/webm',
+            fileName: `voice.${ext}`,
+            language: settingsRef.current.language || 'uz',
+            agentId: emp.personaId,
+          });
+
+          if (!sttRes.ok || !sttRes.text.trim()) {
+            const errMsg = sttRes.message || 'Ovozni tanib bo‘lmadi. Qayta gapiring.';
+            setVoiceSubtitle(errMsg);
+            onNotify?.('error', errMsg);
+            return;
+          }
+
+          const transcript = sttRes.text.trim();
+          setVoiceSubtitle(transcript);
+          if (handleSendRef.current) {
+            await handleSendRef.current(emp.id, transcript, 'voice');
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Ovozni tanishda xatolik yuz berdi.';
+          setVoiceSubtitle(msg);
+          onNotify?.('error', msg);
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+
+      recorder.start(200);
+      setIsListening(true);
+      setVoicePopupOpen(true);
+      setVoiceHeadline(`${targetEmp.name} tinglamoqda...`);
+      setVoiceSubtitle('Gapiring — tugatgach mikrofon tugmasini qayta bosing.');
+
+      // Safety auto-stop after 45s so a forgotten recording doesn't run indefinitely
+      micAutoStopTimerRef.current = window.setTimeout(() => {
+        stopMicRecording(true);
+      }, 45_000);
+    } catch (err) {
+      cleanupMicResources();
+      setIsListening(false);
+      const msg =
+        err instanceof Error && err.name === 'NotAllowedError'
+          ? 'Mikrofonga ruxsat berilmadi. Brauzer sozlamasidan ruxsat bering.'
+          : 'Mikrofonni ishga tushirib bo‘lmadi.';
+      onNotify?.('error', msg);
+    }
+  }, [
+    activeEmployeeId,
+    cleanupMicResources,
+    isListening,
+    isTranscribing,
+    onNotify,
+    sendingAi,
+    stopMicRecording,
+    stopSpeaking,
+  ]);
+
+  // Stop audio playback and microphone immediately when switching away from 3D Ofis
   useEffect(() => {
     if (!isRouteActive) {
       stopSpeaking();
+      stopMicRecording(false);
     }
-  }, [isRouteActive, stopSpeaking]);
+  }, [isRouteActive, stopMicRecording, stopSpeaking]);
 
-  // Cleanup chat, history pagination, rAF & speech streams on unmount
+  // Cleanup chat, history pagination, rAF, mic & speech streams on unmount
   useEffect(() => {
     return () => {
       chatAbortRef.current?.abort();
@@ -529,8 +755,9 @@ export function AgentChatView({
         streamRafRef.current = 0;
       }
       stopSpeaking();
+      stopMicRecording(false);
     };
-  }, [stopSpeaking]);
+  }, [stopMicRecording, stopSpeaking]);
 
   const handleLoadEarlierMessages = useCallback(async (empId: string) => {
     if (loadingEarlierRef.current) return;
@@ -1023,6 +1250,8 @@ export function AgentChatView({
     [notifications]
   );
 
+  handleSendRef.current = handleSendToEmployee;
+
   return (
     <div
       ref={rootRef}
@@ -1034,7 +1263,7 @@ export function AgentChatView({
           employees={employees}
           activeEmployeeId={voicePopupOpen ? activeEmployeeId : null}
           employeePostures={employeePostures}
-          isListening={false}
+          isListening={isListening}
           isSpeaking={isSpeaking}
           speakingLevel={speakingLevel}
           officeActive={settings.officeActive}
@@ -1052,7 +1281,7 @@ export function AgentChatView({
           employees={employees}
           activeEmployeeId={activeEmployeeId}
           focusedView={focusedView}
-          isListening={false}
+          isListening={isListening}
           isSpeaking={isSpeaking}
           speakingLevel={speakingLevel}
           officeActive={settings.officeActive}
@@ -1134,7 +1363,8 @@ export function AgentChatView({
         unreadNotifications={unreadNotifications}
         settings={settings}
         isFullscreen={isFullscreen}
-        isListening={false}
+        isListening={isListening}
+        isTranscribing={isTranscribing}
         isSpeaking={isSpeaking}
         voicePopupOpen={voicePopupOpen}
         voiceHeadline={voiceHeadline}
@@ -1145,6 +1375,9 @@ export function AgentChatView({
         activeDock={activeDock}
         onQuickDraftChange={setQuickDraft}
         onQuickSend={handleQuickSend}
+        onToggleMic={() => {
+          void handleToggleMic();
+        }}
         onToggleOfficeActive={() =>
           setSettings((prev) => ({ ...prev, officeActive: !prev.officeActive }))
         }
@@ -1165,6 +1398,7 @@ export function AgentChatView({
         }}
         onCloseVoicePopup={() => {
           stopSpeaking();
+          stopMicRecording(false);
           setVoicePopupOpen(false);
           setFocusedView(false);
         }}

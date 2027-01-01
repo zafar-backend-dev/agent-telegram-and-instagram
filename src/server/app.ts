@@ -64,6 +64,7 @@ import {
 import {
   generateAiReplyWithFailover,
   streamAiReplyWithFailover,
+  transcribeSpeechWithFailover,
 } from './aiRouter.ts';
 import { getGeminiPoolHealthSummary } from './geminiKeyPool.ts';
 import {
@@ -1782,7 +1783,74 @@ Faqat berilgan real ma’lumotlarga tayan, hech narsani to‘qima.`
     }
   });
 
-  // STT is removed; voice output uses Gemini TTS (uz-UZ) or silent mode (no browser tr-TR TTS).
+  // Unified Speech-to-Text endpoint for all 4 agents (ElevenLabs scribe_v1 primary -> Gemini STT fallback)
+  app.post(
+    '/api/agent-chat/stt',
+    express.json({ limit: '12mb' }),
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+      };
+      res.on('close', onClose);
+      try {
+        const { userId } = await resolveAuthUser(req);
+        const body = (req.body || {}) as {
+          audioBase64?: unknown;
+          mimeType?: unknown;
+          fileName?: unknown;
+          language?: unknown;
+          agentId?: unknown;
+        };
+        const rawBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+        if (!rawBase64) {
+          res.status(400).json({ ok: false, message: 'Audio ma’lumoti yuborilmadi.' });
+          return;
+        }
+        const cleanBase64 = rawBase64.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
+        const audioBuffer = Buffer.from(cleanBase64, 'base64');
+        if (audioBuffer.length < 100) {
+          res.json({ ok: true, data: { text: '', provider: 'elevenlabs', model: 'scribe_v1', latencyMs: 0 } });
+          return;
+        }
+        const mimeType = typeof body.mimeType === 'string' && body.mimeType.trim() ? body.mimeType.trim() : 'audio/webm';
+        const fileName = typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName.trim() : undefined;
+        const language = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'uz';
+
+        const result = await transcribeSpeechWithFailover({
+          userId,
+          audioBuffer,
+          mimeType,
+          fileName,
+          language,
+          signal: abortController.signal,
+        });
+
+        if (!result.ok) {
+          res.status(result.status || 503).json({ ok: false, message: result.message });
+          return;
+        }
+
+        res.json({
+          ok: true,
+          data: {
+            text: result.text,
+            provider: result.provider,
+            model: result.model,
+            latencyMs: result.latencyMs,
+          },
+        });
+      } catch (error) {
+        if (!res.headersSent) {
+          sendDbError(res, error);
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
+
   const parseTtsAgentAndVoice = (body: Record<string, unknown>) => {
     const rawAgent = typeof body.agentId === 'string' ? body.agentId.trim() : 'commander';
     const agentId: AgentPersonaId =

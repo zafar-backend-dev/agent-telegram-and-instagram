@@ -1423,4 +1423,173 @@ export async function deleteAgentMemoryApi(agentId: string, key: string): Promis
   }
 }
 
+export interface ElevenLabsSttSettingsResponse {
+  ok: boolean;
+  isConfigured: boolean;
+  maskedKey: string;
+  sttModel: string;
+  updatedAt: string | null;
+  message?: string;
+}
+
+export async function fetchElevenLabsSettings(): Promise<ElevenLabsSttSettingsResponse> {
+  try {
+    const res = await apiFetch('/api/admin/settings/elevenlabs', { method: 'GET' });
+    const data = (await res.json().catch(() => ({}))) as Partial<ElevenLabsSttSettingsResponse>;
+    if (!res.ok || data.ok === false) {
+      return {
+        ok: false,
+        isConfigured: false,
+        maskedKey: '',
+        sttModel: 'scribe_v1',
+        updatedAt: null,
+        message: data.message || 'ElevenLabs sozlamalarini yuklab bo‘lmadi.',
+      };
+    }
+    return {
+      ok: true,
+      isConfigured: Boolean(data.isConfigured),
+      maskedKey: data.maskedKey || '',
+      sttModel: data.sttModel || 'scribe_v1',
+      updatedAt: data.updatedAt ?? null,
+    };
+  } catch {
+    return {
+      ok: false,
+      isConfigured: false,
+      maskedKey: '',
+      sttModel: 'scribe_v1',
+      updatedAt: null,
+      message: 'Serverga ulanib bo‘lmadi.',
+    };
+  }
+}
+
+export async function saveElevenLabsSettings(payload: {
+  apiKey?: string;
+  sttModel?: string;
+}): Promise<ElevenLabsSttSettingsResponse> {
+  try {
+    const res = await apiFetch('/api/admin/settings/elevenlabs', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as Partial<ElevenLabsSttSettingsResponse>;
+    if (!res.ok || data.ok === false) {
+      return {
+        ok: false,
+        isConfigured: false,
+        maskedKey: '',
+        sttModel: payload.sttModel || 'scribe_v1',
+        updatedAt: null,
+        message: data.message || 'ElevenLabs sozlamalarini saqlab bo‘lmadi.',
+      };
+    }
+    return {
+      ok: true,
+      isConfigured: Boolean(data.isConfigured),
+      maskedKey: data.maskedKey || '',
+      sttModel: data.sttModel || 'scribe_v1',
+      updatedAt: data.updatedAt ?? null,
+      message: data.message,
+    };
+  } catch {
+    return {
+      ok: false,
+      isConfigured: false,
+      maskedKey: '',
+      sttModel: payload.sttModel || 'scribe_v1',
+      updatedAt: null,
+      message: 'Serverga ulanib bo‘lmadi.',
+    };
+  }
+}
+
+export async function testElevenLabsSettings(apiKey?: string): Promise<{
+  ok: boolean;
+  status: number;
+  tier?: string;
+  message: string;
+}> {
+  try {
+    const res = await apiFetch('/api/admin/settings/elevenlabs/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(apiKey ? { apiKey } : {}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      status?: number;
+      tier?: string;
+      message?: string;
+    };
+    return {
+      ok: Boolean(res.ok && data.ok !== false),
+      status: data.status ?? res.status,
+      tier: data.tier,
+      message: data.message || (res.ok ? 'Kalit muvaffaqiyatli tasdiqlandi.' : 'Kalitni tekshirib bo‘lmadi.'),
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      message: 'Serverga ulanib bo‘lmadi.',
+    };
+  }
+}
+
+export async function transcribeAgentSpeech(payload: {
+  audioBase64: string;
+  mimeType: string;
+  fileName?: string;
+  language?: string;
+  agentId?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  ok: boolean;
+  text: string;
+  provider?: 'elevenlabs' | 'gemini';
+  model?: string;
+  latencyMs?: number;
+  message?: string;
+}> {
+  try {
+    const res = await apiFetch('/api/agent-chat/stt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        audioBase64: payload.audioBase64,
+        mimeType: payload.mimeType,
+        fileName: payload.fileName,
+        language: payload.language || 'uz',
+        agentId: payload.agentId,
+      }),
+      signal: payload.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      data?: {
+        text?: string;
+        provider?: 'elevenlabs' | 'gemini';
+        model?: string;
+        latencyMs?: number;
+      };
+    };
+    if (!res.ok || data.ok === false) {
+      return { ok: false, text: '', message: data.message || 'Ovozni matnga aylantirib bo‘lmadi.' };
+    }
+    return {
+      ok: true,
+      text: data.data?.text || '',
+      provider: data.data?.provider,
+      model: data.data?.model,
+      latencyMs: data.data?.latencyMs,
+    };
+  } catch {
+    return { ok: false, text: '', message: 'Serverga ulanib bo‘lmadi.' };
+  }
+}
+
 

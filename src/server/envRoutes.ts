@@ -10,7 +10,12 @@ import {
   upsertEnvVariable,
 } from '../db/envVariablesStore.ts';
 import { appendDiagnosticLog } from '../db/agentSecrets.ts';
-import type { AuthRequest } from '../middleware/auth.ts';
+import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
+import {
+  getElevenLabsSttStatus,
+  saveElevenLabsSttSettings,
+  testElevenLabsApiKey,
+} from './elevenLabsStt.ts';
 
 function sha256Digest(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
@@ -199,6 +204,100 @@ export function registerEnvRoutes(app: Express): void {
       res.status(500).json({
         ok: false,
         message: err instanceof Error ? err.message : 'Qayta yuklab bo‘lmadi.',
+      });
+    }
+  });
+
+  // Allow either external Admin Panel Bearer/X-Admin-Token OR logged-in Settings UI session
+  const requireAdminOrSession = (req: AuthRequest, res: Response, next: NextFunction): void => {
+    const configuredToken = (
+      getGlobalEnvValueSync('ADMIN_API_TOKEN') ||
+      getServerConfig().admin?.apiToken ||
+      ''
+    ).trim();
+    const headerToken =
+      typeof req.headers['x-admin-token'] === 'string'
+        ? req.headers['x-admin-token'].trim()
+        : '';
+    const authHeader = req.headers.authorization;
+    const bearerToken =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+    const suppliedToken = headerToken || bearerToken;
+    if (
+      configuredToken &&
+      suppliedToken &&
+      timingSafeEqual(sha256Digest(suppliedToken), sha256Digest(configuredToken))
+    ) {
+      next();
+      return;
+    }
+    void requireAuth(req, res, next);
+  };
+
+  // --- ElevenLabs Speech-to-Text (scribe_v1) Admin Settings ---
+  app.get('/api/admin/settings/elevenlabs', requireAdminOrSession, async (_req: AuthRequest, res: Response) => {
+    try {
+      const status = await getElevenLabsSttStatus();
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'ElevenLabs sozlamalarini yuklab bo‘lmadi.',
+      });
+    }
+  });
+
+  app.put('/api/admin/settings/elevenlabs', requireAdminOrSession, async (req: AuthRequest, res: Response) => {
+    const body = (req.body || {}) as { apiKey?: unknown; sttModel?: unknown };
+    const apiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
+    const sttModel = typeof body.sttModel === 'string' ? body.sttModel : undefined;
+
+    if (apiKey === undefined && sttModel === undefined) {
+      res.status(400).json({ ok: false, message: 'Saqlash uchun apiKey yoki sttModel yuboring.' });
+      return;
+    }
+
+    try {
+      const actor = getActorLabel(req);
+      const saved = await saveElevenLabsSttSettings({
+        apiKey,
+        sttModel,
+        updatedBy: actor,
+      });
+      void appendDiagnosticLog(
+        null,
+        'INFO',
+        'stt',
+        `ElevenLabs STT sozlamalari yangilandi: configured=${saved.isConfigured} model=${saved.sttModel} by=${actor}`
+      );
+      res.json({
+        ok: true,
+        ...saved,
+        message: saved.isConfigured
+          ? `ElevenLabs STT kaliti saqlandi (${saved.maskedKey}, model: ${saved.sttModel}).`
+          : 'ElevenLabs API kaliti o‘chirildi.',
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'ElevenLabs sozlamalarini saqlab bo‘lmadi.',
+      });
+    }
+  });
+
+  app.post('/api/admin/settings/elevenlabs/test', requireAdminOrSession, async (req: AuthRequest, res: Response) => {
+    const body = (req.body || {}) as { apiKey?: unknown };
+    const apiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
+    try {
+      const result = await testElevenLabsApiKey(apiKey);
+      res.status(result.ok ? 200 : result.status >= 400 ? result.status : 400).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        status: 500,
+        message: err instanceof Error ? err.message : 'ElevenLabs kalitini tekshirib bo‘lmadi.',
       });
     }
   });
