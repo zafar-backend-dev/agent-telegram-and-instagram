@@ -1472,3 +1472,316 @@ export async function autostartConnectedUserbots(): Promise<void> {
     // Skip silently if database isn't ready yet during boot
   }
 }
+
+interface CachedDialogSummary {
+  id: string;
+  title: string;
+  username: string;
+  chatType: 'shaxsiy' | 'guruh' | 'kanal' | 'bot';
+  unreadCount: number;
+  lastDateSec: number;
+  lastDateLabel: string;
+  lastText: string;
+  lastOut: boolean;
+  entity: unknown;
+}
+
+const liveDialogsCache = new Map<
+  number,
+  { fetchedAt: number; dialogs: CachedDialogSummary[] }
+>();
+const liveMessagesCache = new Map<
+  string,
+  { fetchedAt: number; lines: string[] }
+>();
+
+const DIALOGS_CACHE_TTL_MS = 25_000;
+const MESSAGES_CACHE_TTL_MS = 20_000;
+
+function formatTashkentDateTime(unixSeconds: number | undefined): string {
+  if (!unixSeconds || !Number.isFinite(unixSeconds)) return '—';
+  try {
+    return new Intl.DateTimeFormat('uz-UZ', {
+      timeZone: 'Asia/Tashkent',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date(unixSeconds * 1000));
+  } catch {
+    return '—';
+  }
+}
+
+function normalizeSearchText(input: string): string {
+  return input
+    .toLowerCase()
+    .replace(/[‘’`´ʻʼ']/g, '')
+    .replace(/[^a-z0-9а-яё\s@_-]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const UZ_STOPWORDS = new Set([
+  'va', 'ham', 'bilan', 'uchun', 'haqida', 'nima', 'kim', 'kimlar', 'qaysi', 'qanday',
+  'qancha', 'nechta', 'menga', 'meni', 'mening', 'siz', 'sen', 'biz', 'ular', 'telegram',
+  'telegramim', 'telegramda', 'telegramdagi', 'chat', 'chatlar', 'chatim', 'chatimda',
+  'xabar', 'xabarlar', 'suhbat', 'suhbatlar', 'yozdi', 'yozishdi', 'yozishgan', 'yozishdik',
+  'gaplashdi', 'gaplashdik', 'malumot', 'ber', 'ayt', 'kor', 'korsat', 'toliq', 'barcha',
+  'hamma', 'oxirgi', 'bugun', 'kecha', 'guruh', 'guruhlar', 'kanal', 'kanallar', 'odam',
+  'odamlar', 'kishi', 'javlon', 'agent', 'iltimos', 'bor', 'yoq', 'edi', 'ekan', 'deb',
+]);
+
+function extractQueryTokens(query: string): string[] {
+  const norm = normalizeSearchText(query);
+  if (!norm) return [];
+  const raw = norm.split(' ').filter((w) => w.length >= 3);
+  const tokens: string[] = [];
+  for (const w of raw) {
+    const clean = w.replace(/^@/, '');
+    if (clean.length < 3 || UZ_STOPWORDS.has(clean)) continue;
+    tokens.push(clean);
+    // Also add stem without common Uzbek case endings (ni, ning, ga, da, dan, lar)
+    const stemmed = clean.replace(/(ning|dan|lar|ni|ga|da)$/, '');
+    if (stemmed.length >= 3 && stemmed !== clean && !UZ_STOPWORDS.has(stemmed)) {
+      tokens.push(stemmed);
+    }
+  }
+  return Array.from(new Set(tokens)).slice(0, 12);
+}
+
+function summarizeMediaLabel(msg: unknown): string {
+  const m = msg as { media?: { className?: string } } | null;
+  const cls = m?.media?.className || '';
+  if (!cls) return '';
+  if (cls.includes('Photo')) return '[Rasm]';
+  if (cls.includes('Document')) return '[Fayl/Media]';
+  if (cls.includes('WebPage')) return '';
+  if (cls.includes('Geo')) return '[Lokatsiya]';
+  if (cls.includes('Contact')) return '[Kontakt]';
+  if (cls.includes('Poll')) return '[So‘rovnoma]';
+  return `[${cls.replace(/^MessageMedia/, '')}]`;
+}
+
+async function fetchDialogMessageLines(
+  client: TelegramClient,
+  userId: number,
+  dialog: CachedDialogSummary,
+  limit: number
+): Promise<string[]> {
+  const cacheKey = `${userId}:${dialog.id}:${limit}`;
+  const cached = liveMessagesCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < MESSAGES_CACHE_TTL_MS) {
+    return cached.lines;
+  }
+
+  try {
+    const msgs = await client.getMessages(dialog.entity as Parameters<TelegramClient['getMessages']>[0], {
+      limit,
+    });
+    const ordered = [...msgs].reverse();
+    const lines: string[] = [];
+    for (const m of ordered) {
+      if (!m) continue;
+      const textRaw = typeof m.message === 'string' ? m.message.trim() : '';
+      const mediaTag = summarizeMediaLabel(m);
+      const combined = [mediaTag, textRaw].filter(Boolean).join(' ').trim();
+      if (!combined) continue;
+      const isOut = Boolean(m.out);
+      const sender = m.sender as { firstName?: string; lastName?: string; username?: string; title?: string } | undefined;
+      const senderLabel = isOut
+        ? 'Men/Javlon'
+        : sender?.title ||
+          [sender?.firstName, sender?.lastName].filter(Boolean).join(' ').trim() ||
+          (sender?.username ? `@${sender.username}` : dialog.title);
+      const ts = formatTashkentDateTime(typeof m.date === 'number' ? m.date : undefined);
+      lines.push(`  [${ts} | ${senderLabel}]: ${combined.slice(0, 320)}`);
+    }
+    liveMessagesCache.set(cacheKey, { fetchedAt: Date.now(), lines });
+    return lines;
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchLiveTelegramContextForQuery(
+  userId: number,
+  uid: string,
+  userQuery: string
+): Promise<{
+  connected: boolean;
+  dialogsCount: number;
+  unreadChatsCount: number;
+  contextBlock: string;
+}> {
+  let bot = activeBots.get(userId);
+  if (!bot || !bot.client.connected) {
+    try {
+      const startPromise = startUserbot(userId, uid);
+      const timeoutPromise = new Promise<{ ok: false; message: string }>((resolve) =>
+        setTimeout(() => resolve({ ok: false, message: 'timeout' }), 5000)
+      );
+      await Promise.race([startPromise, timeoutPromise]);
+      bot = activeBots.get(userId);
+    } catch {
+      // Ignore startup failure; fallback to DB data
+    }
+  }
+
+  if (!bot || !bot.client.connected) {
+    return {
+      connected: false,
+      dialogsCount: 0,
+      unreadChatsCount: 0,
+      contextBlock: '',
+    };
+  }
+
+  try {
+    let dialogs: CachedDialogSummary[];
+    const cached = liveDialogsCache.get(userId);
+    if (cached && Date.now() - cached.fetchedAt < DIALOGS_CACHE_TTL_MS) {
+      dialogs = cached.dialogs;
+    } else {
+      const rawDialogs = await bot.client.getDialogs({ limit: 80 });
+      dialogs = [];
+      for (const d of rawDialogs) {
+        const id = d.id ? String(d.id) : '';
+        if (!id) continue;
+        const entity = d.entity as
+          | {
+              username?: string;
+              bot?: boolean;
+              firstName?: string;
+              lastName?: string;
+              title?: string;
+            }
+          | undefined;
+        const isBot = Boolean(entity && 'bot' in entity && entity.bot);
+        const chatType: CachedDialogSummary['chatType'] = d.isGroup
+          ? 'guruh'
+          : d.isChannel
+            ? 'kanal'
+            : isBot
+              ? 'bot'
+              : 'shaxsiy';
+        const title =
+          (d.title || '').trim() ||
+          [entity?.firstName, entity?.lastName].filter(Boolean).join(' ').trim() ||
+          (entity?.username ? `@${entity.username}` : `Chat ${id}`);
+        const username =
+          entity?.username && typeof entity.username === 'string'
+            ? `@${entity.username}`
+            : '';
+        const msgObj = d.message as
+          | { message?: string; date?: number; out?: boolean; media?: { className?: string } }
+          | undefined;
+        const rawText = typeof msgObj?.message === 'string' ? msgObj.message.trim() : '';
+        const mediaTag = summarizeMediaLabel(msgObj);
+        const lastText = [mediaTag, rawText].filter(Boolean).join(' ').trim().slice(0, 220);
+        const lastDateSec = typeof msgObj?.date === 'number' ? msgObj.date : Number(d.date || 0);
+        dialogs.push({
+          id,
+          title,
+          username,
+          chatType,
+          unreadCount: typeof d.unreadCount === 'number' ? d.unreadCount : 0,
+          lastDateSec,
+          lastDateLabel: formatTashkentDateTime(lastDateSec),
+          lastText,
+          lastOut: Boolean(msgObj?.out),
+          entity: d.entity,
+        });
+      }
+      dialogs.sort((a, b) => b.lastDateSec - a.lastDateSec);
+      liveDialogsCache.set(userId, { fetchedAt: Date.now(), dialogs });
+    }
+
+    const unreadChats = dialogs.filter((d) => d.unreadCount > 0);
+    const tokens = extractQueryTokens(userQuery);
+
+    // 1. Find dialogs matching people/groups/usernames mentioned in the user's question
+    const matchedDialogs: CachedDialogSummary[] = [];
+    if (tokens.length > 0) {
+      for (const d of dialogs) {
+        const hay = normalizeSearchText(`${d.title} ${d.username} ${d.lastText}`);
+        if (tokens.some((t) => hay.includes(t))) {
+          matchedDialogs.push(d);
+        }
+      }
+    }
+
+    // 2. Pick up to 4 matched dialogs (20 msgs each) + up to 6 most recent private/group dialogs (8 msgs each)
+    const matchedTop = matchedDialogs.slice(0, 4);
+    const matchedIds = new Set(matchedTop.map((d) => d.id));
+    const recentTop = dialogs
+      .filter((d) => (d.chatType === 'shaxsiy' || d.chatType === 'guruh') && !matchedIds.has(d.id))
+      .slice(0, 6);
+
+    const [matchedDetails, recentDetails] = await Promise.all([
+      Promise.all(
+        matchedTop.map(async (d) => ({
+          dialog: d,
+          lines: await fetchDialogMessageLines(bot!.client, userId, d, 20),
+        }))
+      ),
+      Promise.all(
+        recentTop.map(async (d) => ({
+          dialog: d,
+          lines: await fetchDialogMessageLines(bot!.client, userId, d, 8),
+        }))
+      ),
+    ]);
+
+    const dialogOverviewLines = dialogs.slice(0, 50).map((d) => {
+      const handle = d.username ? `, ${d.username}` : '';
+      const unread = d.unreadCount > 0 ? `, O‘QILMAGAN: ${d.unreadCount}` : '';
+      const dir = d.lastOut ? 'Men/Javlon' : 'Suhbatdosh';
+      const snippet = d.lastText ? ` | oxirgi (${dir}): "${d.lastText.slice(0, 140)}"` : '';
+      return `- ${d.title} (${d.chatType}${handle}${unread}) [${d.lastDateLabel}]${snippet}`;
+    });
+
+    const sections: string[] = [
+      `=== JONLI TELEGRAM AKKAUNT MA’LUMOTLARI (TO‘G‘RIDAN-TO‘G‘RI TELEGRAMDAN) ===`,
+      `Jami yuklangan dialoglar: ${dialogs.length} ta (shaxsiy: ${dialogs.filter((d) => d.chatType === 'shaxsiy').length}, guruh: ${dialogs.filter((d) => d.chatType === 'guruh').length}, kanal: ${dialogs.filter((d) => d.chatType === 'kanal').length}, bot: ${dialogs.filter((d) => d.chatType === 'bot').length}) | O‘qilmagan chatlar: ${unreadChats.length} ta`,
+      '',
+      'Barcha faol Telegram dialoglari (eng yangilaridan boshlab):',
+      dialogOverviewLines.length > 0 ? dialogOverviewLines.join('\n') : '- dialoglar topilmadi',
+    ];
+
+    if (matchedDetails.length > 0) {
+      sections.push('', 'Savolingizga mos topilgan Telegram chatlarining batafsil yozishmalari:');
+      for (const item of matchedDetails) {
+        const d = item.dialog;
+        sections.push(
+          `Chat: ${d.title} (${d.chatType}${d.username ? `, ${d.username}` : ''}${d.unreadCount > 0 ? `, o‘qilmagan: ${d.unreadCount}` : ''})\n${item.lines.length > 0 ? item.lines.join('\n') : '  (matnli xabarlar topilmadi)'}`
+        );
+      }
+    }
+
+    if (recentDetails.length > 0) {
+      sections.push('', 'Eng so‘nggi shaxsiy va guruh yozishmalari (jonli Telegram tarixi):');
+      for (const item of recentDetails) {
+        const d = item.dialog;
+        sections.push(
+          `Chat: ${d.title} (${d.chatType}${d.username ? `, ${d.username}` : ''}${d.unreadCount > 0 ? `, o‘qilmagan: ${d.unreadCount}` : ''})\n${item.lines.length > 0 ? item.lines.join('\n') : '  (matnli xabarlar topilmadi)'}`
+        );
+      }
+    }
+
+    return {
+      connected: true,
+      dialogsCount: dialogs.length,
+      unreadChatsCount: unreadChats.length,
+      contextBlock: sections.join('\n'),
+    };
+  } catch {
+    return {
+      connected: true,
+      dialogsCount: 0,
+      unreadChatsCount: 0,
+      contextBlock: '',
+    };
+  }
+}

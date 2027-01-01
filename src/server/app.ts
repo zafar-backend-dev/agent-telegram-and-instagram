@@ -77,6 +77,7 @@ import { TTS_LIMITS } from './uzbekTtsChunker.ts';
 import {
   connectWithStringSession,
   disconnectTelegramAccount,
+  fetchLiveTelegramContextForQuery,
   fetchTelegramAvailableReactions,
   isUserbotOnline,
   sendTelegramLoginCode,
@@ -1022,43 +1023,95 @@ export function createApiApp(): express.Express {
     email: string;
     displayName: string;
     picture: string;
+    userMessage?: string;
+    includeLiveTelegram?: boolean;
   }) {
-    const [report, state, config] = await Promise.all([
+    const [report, state, config, liveTelegram] = await Promise.all([
       getFullReportForUser(params.uid),
       getDashboardStateForUser(params.uid, params.email, params.displayName, params.picture),
       buildEnhancedPublicConfig(
         params.userId,
         isUserbotOnline(params.userId)
       ),
+      params.includeLiveTelegram
+        ? fetchLiveTelegramContextForQuery(params.userId, params.uid, params.userMessage || '')
+        : Promise.resolve({
+            connected: false,
+            dialogsCount: 0,
+            unreadChatsCount: 0,
+            contextBlock: '',
+          }),
     ]);
 
     const snapshot = buildSnapshotFromReport(
       report,
       state,
-      config.telegramRuntimeOnline,
+      config.telegramRuntimeOnline || liveTelegram.connected,
       params.email,
       config.telegramUsername
     );
 
-    const topChats = report.chats.rows.slice(0, 12).map((row) =>
-      `- ${row.chatTitle} (${row.chatType}${row.username ? `, ${row.username}` : ''}): ${row.messageCount} jami xabar (${row.storedMessages} xotirada), ${row.mediaCount} media, oxirgi faollik: ${row.lastActive}${row.summary ? ` | mazmun: ${row.summary.slice(0, 140)}` : ''}`
+    // Sort DB conversations so most recently active / highest message count appear first
+    const sortedConvs = [...state.conversations].sort((a, b) => {
+      const timeCmp = String(b.lastActive || '').localeCompare(String(a.lastActive || ''));
+      if (timeCmp !== 0) return timeCmp;
+      return (b.messages?.length || 0) - (a.messages?.length || 0);
+    });
+
+    // Query-aware matching across ALL stored DB conversations (never misses older or lower-ID chats!)
+    const rawQuery = (params.userMessage || '')
+      .toLowerCase()
+      .replace(/[‘’`´ʻʼ']/g, '')
+      .replace(/[^a-z0-9а-яё\s@_-]+/gi, ' ');
+    const queryWords = rawQuery
+      .split(/\s+/)
+      .map((w) => w.replace(/^@/, '').trim())
+      .filter((w) => w.length >= 3);
+
+    const matchedDbConvs =
+      queryWords.length > 0
+        ? sortedConvs
+            .filter((conv) => {
+              const hay = `${conv.chatTitle} ${conv.username || ''} ${conv.summary || ''}`
+                .toLowerCase()
+                .replace(/[‘’`´ʻʼ']/g, '');
+              return queryWords.some((w) => hay.includes(w));
+            })
+            .slice(0, 6)
+        : [];
+    const matchedDbIds = new Set(matchedDbConvs.map((c) => c.id));
+
+    const topChats = report.chats.rows.slice(0, 30).map((row) =>
+      `- ${row.chatTitle} (${row.chatType}${row.username ? `, ${row.username}` : ''}): ${row.messageCount} jami xabar (${row.storedMessages} xotirada), ${row.mediaCount} media, oxirgi faollik: ${row.lastActive}${row.summary ? ` | mazmun: ${row.summary.slice(0, 180)}` : ''}`
     );
 
-    const recentMessages = state.conversations
-      .slice(0, 8)
+    const matchedDbLines = matchedDbConvs.map((conv) => {
+      const tail = conv.messages
+        .slice(-20)
+        .map(
+          (m) =>
+            `  [${m.time || '—'} | ${m.role === 'assistant' ? 'Agent' : m.senderName || 'Foydalanuvchi'}${m.mediaTag ? ` | ${m.mediaTag}` : ''}]: ${m.text.slice(0, 260)}`
+        )
+        .join('\n');
+      return `Chat: ${conv.chatTitle} (${conv.chatType}${conv.username ? `, ${conv.username}` : ''})\n${tail || '  (saqlangan xabarlar yo‘q)'}`;
+    });
+
+    const recentMessages = sortedConvs
+      .filter((c) => !matchedDbIds.has(c.id))
+      .slice(0, 15)
       .map((conv) => {
         const tail = conv.messages
-          .slice(-4)
+          .slice(-6)
           .map(
             (m) =>
-              `  [${m.time || '—'} | ${m.role === 'assistant' ? 'Agent' : m.senderName || 'Foydalanuvchi'}${m.mediaTag ? ` | ${m.mediaTag}` : ''}]: ${m.text.slice(0, 140)}`
+              `  [${m.time || '—'} | ${m.role === 'assistant' ? 'Agent' : m.senderName || 'Foydalanuvchi'}${m.mediaTag ? ` | ${m.mediaTag}` : ''}]: ${m.text.slice(0, 200)}`
           )
           .join('\n');
-        return `Chat: ${conv.chatTitle} (${conv.chatType})\n${tail || '  (saqlangan xabarlar yo‘q)'}`;
+        return `Chat: ${conv.chatTitle} (${conv.chatType}${conv.username ? `, ${conv.username}` : ''})\n${tail || '  (saqlangan xabarlar yo‘q)'}`;
       });
 
     const activeGroupLines = state.groups.groups
-      .slice(0, 15)
+      .slice(0, 25)
       .map(
         (g) =>
           `- ${g.title} (${g.enabled ? 'faol' : 'o‘chirilgan'}, a’zolar: ${g.memberCount}, javoblar: ${g.messagesHandled}, oxirgi: ${g.lastMessageAt})`
@@ -1074,36 +1127,41 @@ export function createApiApp(): express.Express {
 
     const importantLogs = state.logs
       .filter((l) => l.level === 'ERROR' || l.level === 'WARNING')
-      .slice(-12)
-      .reverse()
-      .map((l) => `- [${l.timestamp}] ${l.level} (${l.module}): ${l.message.slice(0, 180)}`);
-
-    const latestLogs = state.logs
-      .slice(-18)
+      .slice(-10)
       .reverse()
       .map((l) => `- [${l.timestamp}] ${l.level} (${l.module}): ${l.message.slice(0, 160)}`);
+
+    const latestLogs = state.logs
+      .slice(-12)
+      .reverse()
+      .map((l) => `- [${l.timestamp}] ${l.level} (${l.module}): ${l.message.slice(0, 140)}`);
 
     const mediaLines = report.mediaBreakdown.map((m) => `- ${m.label}: ${m.count}`);
     const topEmojiLines = report.reactions.topEmojis.map((e) => `${e.emoji} (${e.count})`);
 
     const contextText = [
       `Vaqt: ${report.generatedAt} (Toshkent vaqti)`,
-      `Bot holati: ${report.running ? 'ISHLAMOQDA' : 'TO‘XTATILGAN'} | Telegram ulangan: ${config.telegramConnected ? 'ha' : 'yo‘q'} | Telegram runtime online: ${config.telegramRuntimeOnline ? 'ha' : 'yo‘q'}`,
+      `Bot holati: ${report.running ? 'ISHLAMOQDA' : 'TO‘XTATILGAN'} | Telegram ulangan: ${config.telegramConnected ? 'ha' : 'yo‘q'} | Telegram runtime online: ${config.telegramRuntimeOnline || liveTelegram.connected ? 'ha' : 'yo‘q'}`,
       `Akkaunt: ${state.profile.firstName} ${state.profile.lastName} (${state.profile.username || config.telegramUsername || '—'})`,
       `Asosiy raqamlar: bugun ${state.status.messagesToday} xabar (jami ${state.status.messagesTotal}), bugun ${state.status.reactionsToday} reaksiya (jami ${state.status.reactionsTotal}), o‘rtacha javob: ${state.status.avgResponseMs} ms`,
-      `Chatlar: jami ${report.chats.total} (shaxsiy: ${report.chats.private}, guruh: ${report.chats.group}, kanal: ${report.chats.channel}), saqlangan xabarlar: ${report.chats.storedMessages}`,
+      `DB da qayd etilgan chatlar: jami ${report.chats.total} (shaxsiy: ${report.chats.private}, guruh: ${report.chats.group}, kanal: ${report.chats.channel}), saqlangan xabarlar: ${report.chats.storedMessages}`,
       `Guruhlar: ${report.groups.active}/${report.groups.total} faol (maxfiy: ${report.groups.privateActive}/${report.groups.privateTotal})`,
       `Reaksiyalar: jami hodisa ${report.reactions.totalEvents} (Telegramdan kelgan: ${report.reactions.incomingFromTelegram}, Agent qo‘ygan: ${report.reactions.sentByAgent}), faol qoidalar: ${report.reactions.activeRules}/${report.reactions.totalRules}`,
       `Top emojilar: ${topEmojiLines.length > 0 ? topEmojiLines.join(', ') : 'yo‘q'}`,
       '',
+      liveTelegram.contextBlock ? liveTelegram.contextBlock : '',
+      liveTelegram.contextBlock ? '' : '',
+      matchedDbLines.length > 0 ? 'Savolga mos DB xotirasidagi batafsil chatlar:' : '',
+      matchedDbLines.length > 0 ? matchedDbLines.join('\n') : '',
+      matchedDbLines.length > 0 ? '' : '',
+      'DB dagi barcha qayd etilgan chatlar:',
+      topChats.length > 0 ? topChats.join('\n') : '- hozircha DB da chatlar qayd etilmagan',
+      '',
+      'DB dagi oxirgi yozishmalar:',
+      recentMessages.length > 0 ? recentMessages.join('\n') : '- hozircha DB da saqlangan yozishmalar yo‘q',
+      '',
       'Media taqsimoti:',
       mediaLines.length > 0 ? mediaLines.join('\n') : '- hozircha yo‘q',
-      '',
-      'Eng faol chatlar:',
-      topChats.length > 0 ? topChats.join('\n') : '- hozircha chatlar qayd etilmagan',
-      '',
-      'Oxirgi yozishmalardan parchalar:',
-      recentMessages.length > 0 ? recentMessages.join('\n') : '- hozircha saqlangan yozishmalar yo‘q',
       '',
       'Guruhlar ro‘yxati:',
       activeGroupLines.length > 0 ? activeGroupLines.join('\n') : '- hozircha guruhlar yo‘q',
@@ -1117,7 +1175,9 @@ export function createApiApp(): express.Express {
       '',
       'So‘nggi log yozuvlari:',
       latestLogs.length > 0 ? latestLogs.join('\n') : '- loglar bo‘sh',
-    ].join('\n');
+    ]
+      .filter((line) => line !== undefined)
+      .join('\n');
 
     return { contextText, snapshot };
   }
@@ -1251,6 +1311,11 @@ export function createApiApp(): express.Express {
         : [];
 
       const activeAgent = resolveSpecialistAgent(agentMode, message);
+      const customEmp = body.customEmployee;
+      const customNameLower =
+        customEmp && typeof customEmp.name === 'string' ? customEmp.name.trim().toLowerCase() : '';
+      const isJavlon = activeAgent === 'commander' || customNameLower.includes('javlon');
+
       const [{ contextText }, userAgentRow, agentMemories, userTasksList] = await Promise.all([
         buildLiveAgentContext({
           userId,
@@ -1258,6 +1323,8 @@ export function createApiApp(): express.Express {
           email,
           displayName,
           picture,
+          userMessage: message,
+          includeLiveTelegram: isJavlon,
         }),
         getUserAgent(userId, activeAgent),
         listAgentMemory(userId, activeAgent),
@@ -1273,9 +1340,6 @@ export function createApiApp(): express.Express {
         .map((t) => `- [${t.status === 'done' ? 'Bajarildi' : 'Faol'}] (${t.employeeId}) ${t.title} — ${t.dueLabel}`)
         .join('\n');
 
-      const baseSystemPrompt = buildAgentPersonaPrompt(activeAgent, contextText);
-      const customEmp = body.customEmployee;
-      let systemPrompt = baseSystemPrompt;
       const empName =
         customEmp && typeof customEmp.name === 'string' && customEmp.name.trim()
           ? customEmp.name.trim().slice(0, 60)
@@ -1298,23 +1362,22 @@ export function createApiApp(): express.Express {
           : 'uz';
       const langName =
         empLang === 'tr' ? 'Turkish' : empLang === 'ru' ? 'Russian' : empLang === 'en' ? 'English' : 'Uzbek (Latin)';
-      const isJavlon = activeAgent === 'commander';
 
-      systemPrompt = [
+      const systemPrompt = [
         `SEN HOZIR AGENT AI VIRTUAL OFISIDAGI FOYDALANUVCHINING SHAXSIY XODIMISAN:`,
         `Ism: ${empName}`,
         empRole ? `Lavozim: ${empRole}` : '',
         empPrompt ? `Rol ko‘rsatmasi: ${empPrompt}` : '',
         isJavlon
-          ? `Muhim: Telegram xabarlari va akkaunt amallarini ham sen (Javlon) boshqarasan.`
+          ? `MUHIM (TELEGRAM TO‘LIQ BILIMI): Senga quyida foydalanuvchining haqiqiy Telegram akkauntidan jonli yuklangan barcha dialoglar, suhbatdoshlar, guruhlar, kanallar, o‘qilmagan xabarlar va real yozishmalar tarixi hamda DB xotirasi to‘liq berilgan. Foydalanuvchi Telegrami, kimlar bilan yozishgani, aniq bir odam/guruh/kanal, oxirgi xabarlar yoki suhbat mazmuni haqida so‘rasa, hech narsani yashirmasdan va qisqartirmasdan, aniq ismlar, @username, vaqtlar va xabar mazmunlari bilan TO‘LIQ va BATAFSIL javob ber. Faqat berilgan real ma’lumotlarga tayan, yo‘q narsani to‘qima.`
           : `Muhim: Telegram akkaunt amallari kerak bo‘lsa, foydalanuvchiga buni Javlon bajarishini samimiy eslat.`,
         empColleagues ? `Jamoadoshlar: ${empColleagues}` : '',
         memoryContext ? `Ushbu foydalanuvchi haqidagi shaxsiy xotirang (faqat shu foydalanuvchiga tegishli):\n${memoryContext}` : '',
         dbTasksContext ? `Ushbu foydalanuvchining ofis vazifalari:\n${dbTasksContext}` : '',
         empLang === 'uz'
-          ? `Til va uslub: faqat sof, adabiy o‘zbek tilida (lotin yozuvida) tabiiy va hurmatli ohangda javob ber. Ruscha yoki turkcha so‘zlar va ortiqcha markdown belgilarsiz, ovozli o‘qishga qulay 1-3 ravon jumla yoz.`
-          : `Javob tili: ${langName}. Qisqa, tabiiy, insoniy, ovozli o‘qishga qulay 1-3 jumla yoz (ortiqcha markdown belgilarisiz).`,
-        isJavlon ? `\n--- Tizim holati (ma’lumot uchun) ---\n${contextText}` : '',
+          ? `Til va uslub: faqat sof, adabiy o‘zbek tilida (lotin yozuvida) tabiiy va hurmatli ohangda javob ber. Oddiy suhbatda qisqa va ravon bo‘l, lekin Telegram chatlari, yozishmalar yoki hisobot so‘ralganda barcha kerakli tafsilotlarni to‘liq va tushunarli bayon qil.`
+          : `Javob tili: ${langName}. Tabiiy va hurmatli ohangda javob ber; Telegram chatlari yoki hisobot so‘ralganda barcha tafsilotlarni to‘liq taqdim et.`,
+        isJavlon ? `\n--- Tizim va jonli Telegram holati ---\n${contextText.slice(0, 24000)}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -1327,7 +1390,7 @@ export function createApiApp(): express.Express {
         history,
         userMessage: message,
         forceProvider: 'gemini_pool',
-        maxTokens: 1500,
+        maxTokens: 2048,
       });
 
       const [updatedReport, updatedState, updatedConfig] = await Promise.all([
@@ -1471,6 +1534,11 @@ export function createApiApp(): express.Express {
         : [];
 
       const activeAgent = resolveSpecialistAgent(agentMode, message);
+      const customEmp = body.customEmployee;
+      const customNameLower =
+        customEmp && typeof customEmp.name === 'string' ? customEmp.name.trim().toLowerCase() : '';
+      const isJavlon = activeAgent === 'commander' || customNameLower.includes('javlon');
+
       const [{ contextText }, userAgentRow, agentMemories, userTasksList] = await Promise.all([
         buildLiveAgentContext({
           userId,
@@ -1478,13 +1546,14 @@ export function createApiApp(): express.Express {
           email,
           displayName,
           picture,
+          userMessage: message,
+          includeLiveTelegram: isJavlon,
         }),
         getUserAgent(userId, activeAgent),
         listAgentMemory(userId, activeAgent),
         listUserTasks(userId),
       ]);
 
-      const customEmp = body.customEmployee;
       const empName =
         customEmp && typeof customEmp.name === 'string' && customEmp.name.trim()
           ? customEmp.name.trim().slice(0, 60)
@@ -1501,7 +1570,6 @@ export function createApiApp(): express.Express {
         customEmp && typeof customEmp.language === 'string'
           ? customEmp.language.trim().slice(0, 8)
           : 'uz';
-      const isJavlon = activeAgent === 'commander';
 
       const memoryContext = agentMemories
         .slice(0, 12)
@@ -1516,18 +1584,18 @@ export function createApiApp(): express.Express {
         `Sen AGENT AI virtual ofisidagi foydalanuvchining shaxsiy xodimisan. Isming: ${empName}. Lavoziming: ${empRole}.`,
         empPrompt ? `Shaxsiyating va vazifang: ${empPrompt}` : '',
         isJavlon
-          ? `Muhim: Telegram xabarlariga javob beruvchi bosh agent sensan (Javlon).`
+          ? `MUHIM (TELEGRAM TO‘LIQ BILIMI): Senga quyida foydalanuvchining haqiqiy Telegram akkauntidan jonli yuklangan barcha dialoglar, suhbatdoshlar, guruhlar, kanallar, o‘qilmagan xabarlar va real yozishmalar tarixi hamda DB xotirasi to‘liq berilgan. Foydalanuvchi Telegrami, kimlar bilan yozishgani, aniq bir odam/guruh/kanal, oxirgi xabarlar yoki suhbat mazmuni haqida so‘rasa, hech narsani yashirmasdan va qisqartirmasdan, aniq ismlar, @username, vaqtlar va xabar mazmunlari bilan TO‘LIQ va BATAFSIL javob ber. Faqat berilgan real ma’lumotlarga tayan, yo‘q narsani to‘qima.`
           : `Muhim: Telegram xabarlari va akkaunt amallari bilan bog‘liq savol bo‘lsa, foydalanuvchiga buni Javlon boshqarishini samimiy eslat, boshqa barcha so‘rovlarga o‘z mutaxassisliging bo‘yicha to‘liq javob ber.`,
         memoryContext ? `Ushbu foydalanuvchining xotiralari (faqat shu foydalanuvchiga tegishli):\n${memoryContext}` : '',
         dbTasksContext ? `Bugungi vazifalar:\n${dbTasksContext}` : '',
         empLang === 'uz'
           ? `GAPIRISH USLUBI (Juda muhim):
-- Haqiqiy tirik odamdek, samimiy, tabiiy va jonli suhbatdosh ohangda gapir — robotga o‘xshash quruq shablonlar, ro‘yxatlar, yulduzcha (*) yoki markdown belgilarini UMUMAN ishlatma.
+- Haqiqiy tirik odamdek, samimiy, tabiiy va jonli suhbatdosh ohangda gapir — ortiqcha yulduzcha (*) yoki murakkab markdown belgilarini ishlatma.
 - Faqat sof, ravon adabiy o‘zbek tilida (lotin yozuvida) yoz.
-- Ovozli o‘qishga qulay, qisqa va mazmunli 1–2 (ko‘pi bilan 3) tabiiy jumla bilan javob ber.
+- Oddiy salom-alikda qisqa (1–2 jumla) bo‘l, lekin foydalanuvchi Telegram chatlari, suhbatdoshlar, yozishmalar mazmuni yoki hisobot haqida so‘rasa, barcha kerakli ismlar va tafsilotlar bilan TO‘LIQ javob ber.
 - Foydalanuvchi — kompaniya egasi ("xo‘jayin"). Hurmat bilan, lekin iliq va erkin gaplash.`
-          : `Speak naturally like a real friendly human teammate in 1–2 concise sentences with zero markdown or robotic templates.`,
-        isJavlon ? `\n--- Hozirgi Telegram va tizim holati ---\n${contextText.slice(0, 2600)}` : '',
+          : `Speak naturally like a real friendly human teammate with zero markdown. Be concise for casual chat, and thorough with full names, timestamps, and message details whenever asked about Telegram chats or reports.`,
+        isJavlon ? `\n--- Hozirgi jonli Telegram va tizim holati ---\n${contextText.slice(0, 24000)}` : '',
       ]
         .filter(Boolean)
         .join('\n');
