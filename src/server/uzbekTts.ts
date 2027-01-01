@@ -1625,6 +1625,10 @@ function normalizeAudioMimeType(raw?: string): string {
   return 'audio/webm';
 }
 
+// Detect Korean (Hangul), Chinese (CJK), Japanese (Kana), Arabic, Thai, Devanagari ASR hallucinations
+const FOREIGN_SCRIPT_HALLUCINATION_RE =
+  /[\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\u0600-\u06FF\u0E00-\u0E7F\u0900-\u097F]/g;
+
 function cleanTranscriptText(raw: string): string {
   const trimmed = raw
     .replace(/^\s*["'«“]+|["'»”]+\s*$/g, '')
@@ -1633,6 +1637,20 @@ function cleanTranscriptText(raw: string): string {
   if (!trimmed) return '';
   if (/^(\[?(silence|no speech|inaudible|music|blank_audio)\]?|\.+|-+)$/i.test(trimmed)) {
     return '';
+  }
+  // Reject or strip Korean/Chinese/Japanese/foreign-script hallucinations caused by noisy/silent mic audio
+  const foreignMatches = trimmed.match(FOREIGN_SCRIPT_HALLUCINATION_RE);
+  if (foreignMatches && foreignMatches.length > 0) {
+    const cleaned = trimmed
+      .replace(FOREIGN_SCRIPT_HALLUCINATION_RE, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    // If most of the output was foreign script or less than 2 valid letters remain, treat as hallucination
+    const validLetters = cleaned.match(/[a-zA-Zа-яА-ЯёЁўқғҳЎҚҒҲ]/g)?.length ?? 0;
+    if (validLetters < 2 || foreignMatches.length >= validLetters) {
+      return '';
+    }
+    return cleaned;
   }
   return trimmed;
 }
@@ -1672,8 +1690,8 @@ export async function transcribeUzbekAudio(options: {
 
   const langPrompt =
     options.language === 'en'
-      ? 'Transcribe this spoken English audio verbatim. Return only the spoken words, or an empty string if silent.'
-      : 'You are an expert Uzbek speech transcriber (language: uz-UZ, Uzbek Latin script). Transcribe the audio accurately in standard Uzbek Latin spelling (use correct oʻ, gʻ, sh, ch, ng, q, x, h). Common names and commands include: Javlon, Madina, Sardor, Aziz, xo‘jayin, o‘rningdan tur, oldimga kel, bor ishingga, ishingga qayt, hisobot ber. Return ONLY the exact spoken words without quotes, labels, or explanations. If there is only silence, breathing, or background noise, return an empty string.';
+      ? 'Transcribe this spoken English audio verbatim in Latin script ONLY. NEVER output Korean, Chinese, Japanese, or other non-Latin scripts. Return only the spoken words, or an empty string if silent or noisy.'
+      : 'You are an expert Uzbek speech transcriber (language: uz-UZ, strictly Uzbek Latin script ONLY). Transcribe the audio accurately in standard Uzbek Latin spelling (oʻ, gʻ, sh, ch, ng, q, x, h). STRICT RULE: Output ONLY Uzbek Latin letters (and numbers/punctuation). NEVER output Korean, Chinese, Japanese, Arabic, or any foreign script under any circumstance. Common names and commands: Javlon, Madina, Sardor, Aziz, xo‘jayin, o‘rningdan tur, oldimga kel, bor ishingga, ishingga qayt, hisobot ber. Return ONLY the exact spoken words without quotes or explanations. If there is only silence, breathing, background noise, or unclear sound, return an empty string.';
 
   const modelOrder = [TRANSCRIBE_MODEL, TRANSCRIBE_FALLBACK_MODEL];
   let lastError = 'Ovozni matnga aylantirib bo‘lmadi.';
