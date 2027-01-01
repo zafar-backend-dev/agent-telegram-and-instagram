@@ -1369,15 +1369,21 @@ export function createApiApp(): express.Express {
         empRole ? `Lavozim: ${empRole}` : '',
         empPrompt ? `Rol ko‘rsatmasi: ${empPrompt}` : '',
         isJavlon
-          ? `MUHIM (TELEGRAM TO‘LIQ BILIMI): Senga quyida foydalanuvchining haqiqiy Telegram akkauntidan jonli yuklangan barcha dialoglar, suhbatdoshlar, guruhlar, kanallar, o‘qilmagan xabarlar va real yozishmalar tarixi hamda DB xotirasi to‘liq berilgan. Foydalanuvchi Telegrami, kimlar bilan yozishgani, aniq bir odam/guruh/kanal, oxirgi xabarlar yoki suhbat mazmuni haqida so‘rasa, hech narsani yashirmasdan va qisqartirmasdan, aniq ismlar, @username, vaqtlar va xabar mazmunlari bilan TO‘LIQ va BATAFSIL javob ber. Faqat berilgan real ma’lumotlarga tayan, yo‘q narsani to‘qima.`
+          ? `MUHIM (TELEGRAM CHUQUR TAHLIL PROTOKOLI): Senga quyida foydalanuvchining haqiqiy Telegram akkauntidan jonli yuklangan barcha dialoglar, suhbatdoshlar, guruhlar, kanallar, o‘qilmagan/javobsiz chatlar, muhim signallar va 40 tagacha real yozishmalar tarixi berilgan.
+Foydalanuvchi biror chat, odam, guruh yoki Telegrami haqida so‘raganda:
+1. SO‘RALGAN SAVOLGA TO‘LIQ JAVOB: aniq ismlar, @username, sanalar/vaqtlar, asosiy xabarlar va kelishuvlarni to‘liq ayt.
+2. CHUQUR TAHLIL: suhbatning asl maqsadi, suhbatdoshning kayfiyati/niyati, aytilgan raqamlar/narxlar/muddatlar, va’dalar va kim oxirgi bo‘lib yozganini tahlil qil.
+3. SIZ BILMAGAN / E’TIBORDAN CHETDA QOLGAN MUHIM JIHATLAR: foydalanuvchi alohida so‘ramagan bo‘lsa ham, javobsiz qolgan muhim xabarlar, o‘qilmagan chatlar, pul/to‘lov/buyurtma/uchrashuv/muddat signallari, yashirin muammolar yoki xavflarni albatta ochiq aytib o‘t.
+4. KEYINGI QADAM TAVSIYASI: hozir kimga va nima deb javob berish eng to‘g‘ri ekanini amaliy tavsiya qil.
+Faqat berilgan real ma’lumotlarga tayan, hech narsani to‘qima.`
           : `Muhim: Telegram akkaunt amallari kerak bo‘lsa, foydalanuvchiga buni Javlon bajarishini samimiy eslat.`,
         empColleagues ? `Jamoadoshlar: ${empColleagues}` : '',
         memoryContext ? `Ushbu foydalanuvchi haqidagi shaxsiy xotirang (faqat shu foydalanuvchiga tegishli):\n${memoryContext}` : '',
         dbTasksContext ? `Ushbu foydalanuvchining ofis vazifalari:\n${dbTasksContext}` : '',
         empLang === 'uz'
-          ? `Til va uslub: faqat sof, adabiy o‘zbek tilida (lotin yozuvida) tabiiy va hurmatli ohangda javob ber. Oddiy suhbatda qisqa va ravon bo‘l, lekin Telegram chatlari, yozishmalar yoki hisobot so‘ralganda barcha kerakli tafsilotlarni to‘liq va tushunarli bayon qil.`
-          : `Javob tili: ${langName}. Tabiiy va hurmatli ohangda javob ber; Telegram chatlari yoki hisobot so‘ralganda barcha tafsilotlarni to‘liq taqdim et.`,
-        isJavlon ? `\n--- Tizim va jonli Telegram holati ---\n${contextText.slice(0, 24000)}` : '',
+          ? `Til va uslub: faqat sof, adabiy o‘zbek tilida (lotin yozuvida) tabiiy va hurmatli ohangda javob ber. Oddiy salom-alikda qisqa bo‘l, lekin chat yoki Telegram tahlili so‘ralganda hech narsani qisqartirmay, yuqoridagi 4 qism bo‘yicha to‘liq va mukammal tahlil ber.`
+          : `Javob tili: ${langName}. Be concise for casual chat, and provide a complete 4-part deep analysis (direct answer, full context, hidden/missed details, and recommended action) whenever asked about any chat or Telegram.`,
+        isJavlon ? `\n--- Tizim va jonli Telegram holati ---\n${contextText.slice(0, 32000)}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -1390,7 +1396,7 @@ export function createApiApp(): express.Express {
         history,
         userMessage: message,
         forceProvider: 'gemini_pool',
-        maxTokens: 2048,
+        maxTokens: 3072,
       });
 
       const [updatedReport, updatedState, updatedConfig] = await Promise.all([
@@ -1584,7 +1590,13 @@ export function createApiApp(): express.Express {
         `Sen AGENT AI virtual ofisidagi foydalanuvchining shaxsiy xodimisan. Isming: ${empName}. Lavoziming: ${empRole}.`,
         empPrompt ? `Shaxsiyating va vazifang: ${empPrompt}` : '',
         isJavlon
-          ? `MUHIM (TELEGRAM TO‘LIQ BILIMI): Senga quyida foydalanuvchining haqiqiy Telegram akkauntidan jonli yuklangan barcha dialoglar, suhbatdoshlar, guruhlar, kanallar, o‘qilmagan xabarlar va real yozishmalar tarixi hamda DB xotirasi to‘liq berilgan. Foydalanuvchi Telegrami, kimlar bilan yozishgani, aniq bir odam/guruh/kanal, oxirgi xabarlar yoki suhbat mazmuni haqida so‘rasa, hech narsani yashirmasdan va qisqartirmasdan, aniq ismlar, @username, vaqtlar va xabar mazmunlari bilan TO‘LIQ va BATAFSIL javob ber. Faqat berilgan real ma’lumotlarga tayan, yo‘q narsani to‘qima.`
+          ? `MUHIM (TELEGRAM CHUQUR TAHLIL PROTOKOLI): Senga quyida foydalanuvchining haqiqiy Telegram akkauntidan jonli yuklangan barcha dialoglar, suhbatdoshlar, guruhlar, kanallar, o‘qilmagan/javobsiz chatlar, muhim signallar va 40 tagacha real yozishmalar tarixi berilgan.
+Foydalanuvchi biror chat, odam, guruh yoki Telegrami haqida so‘raganda:
+1. SO‘RALGAN SAVOLGA TO‘LIQ JAVOB: aniq ismlar, @username, sanalar/vaqtlar, asosiy xabarlar va kelishuvlarni to‘liq ayt.
+2. CHUQUR TAHLIL: suhbatning asl maqsadi, suhbatdoshning kayfiyati/niyati, aytilgan raqamlar/narxlar/muddatlar, va’dalar va kim oxirgi bo‘lib yozganini tahlil qil.
+3. SIZ BILMAGAN / E’TIBORDAN CHETDA QOLGAN MUHIM JIHATLAR: foydalanuvchi alohida so‘ramagan bo‘lsa ham, javobsiz qolgan muhim xabarlar, o‘qilmagan chatlar, pul/to‘lov/buyurtma/uchrashuv/muddat signallari, yashirin muammolar yoki xavflarni albatta ochiq aytib o‘t.
+4. KEYINGI QADAM TAVSIYASI: hozir kimga va nima deb javob berish eng to‘g‘ri ekanini amaliy tavsiya qil.
+Faqat berilgan real ma’lumotlarga tayan, hech narsani to‘qima.`
           : `Muhim: Telegram xabarlari va akkaunt amallari bilan bog‘liq savol bo‘lsa, foydalanuvchiga buni Javlon boshqarishini samimiy eslat, boshqa barcha so‘rovlarga o‘z mutaxassisliging bo‘yicha to‘liq javob ber.`,
         memoryContext ? `Ushbu foydalanuvchining xotiralari (faqat shu foydalanuvchiga tegishli):\n${memoryContext}` : '',
         dbTasksContext ? `Bugungi vazifalar:\n${dbTasksContext}` : '',
@@ -1592,10 +1604,10 @@ export function createApiApp(): express.Express {
           ? `GAPIRISH USLUBI (Juda muhim):
 - Haqiqiy tirik odamdek, samimiy, tabiiy va jonli suhbatdosh ohangda gapir — ortiqcha yulduzcha (*) yoki murakkab markdown belgilarini ishlatma.
 - Faqat sof, ravon adabiy o‘zbek tilida (lotin yozuvida) yoz.
-- Oddiy salom-alikda qisqa (1–2 jumla) bo‘l, lekin foydalanuvchi Telegram chatlari, suhbatdoshlar, yozishmalar mazmuni yoki hisobot haqida so‘rasa, barcha kerakli ismlar va tafsilotlar bilan TO‘LIQ javob ber.
+- Oddiy salom-alikda qisqa (1–2 jumla) bo‘l, lekin foydalanuvchi Telegram chatlari, suhbatdoshlar yoki hisobot haqida so‘rasa, hech narsani qisqartirmay, so‘ralgan ma’lumotlarni ham, foydalanuvchi bilmagan/ko‘rmagan muhim signallarni ham to‘liq tahlil qilib ber.
 - Foydalanuvchi — kompaniya egasi ("xo‘jayin"). Hurmat bilan, lekin iliq va erkin gaplash.`
-          : `Speak naturally like a real friendly human teammate with zero markdown. Be concise for casual chat, and thorough with full names, timestamps, and message details whenever asked about Telegram chats or reports.`,
-        isJavlon ? `\n--- Hozirgi jonli Telegram va tizim holati ---\n${contextText.slice(0, 24000)}` : '',
+          : `Speak naturally like a real friendly human teammate with zero markdown. Be concise for casual chat, and provide a complete 4-part deep analysis (direct answer, full context, hidden/missed details, and recommended action) whenever asked about Telegram chats.`,
+        isJavlon ? `\n--- Hozirgi jonli Telegram va tizim holati ---\n${contextText.slice(0, 32000)}` : '',
       ]
         .filter(Boolean)
         .join('\n');

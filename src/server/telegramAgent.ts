@@ -1712,46 +1712,87 @@ export async function fetchLiveTelegramContextForQuery(
       }
     }
 
-    // 2. Pick up to 4 matched dialogs (20 msgs each) + up to 6 most recent private/group dialogs (8 msgs each)
+    // 2. Pick up to 4 matched dialogs (40 msgs each) + up to 8 most recent private/group dialogs (15 msgs each)
     const matchedTop = matchedDialogs.slice(0, 4);
     const matchedIds = new Set(matchedTop.map((d) => d.id));
     const recentTop = dialogs
       .filter((d) => (d.chatType === 'shaxsiy' || d.chatType === 'guruh') && !matchedIds.has(d.id))
-      .slice(0, 6);
+      .slice(0, 8);
 
     const [matchedDetails, recentDetails] = await Promise.all([
       Promise.all(
         matchedTop.map(async (d) => ({
           dialog: d,
-          lines: await fetchDialogMessageLines(bot!.client, userId, d, 20),
+          lines: await fetchDialogMessageLines(bot!.client, userId, d, 40),
         }))
       ),
       Promise.all(
         recentTop.map(async (d) => ({
           dialog: d,
-          lines: await fetchDialogMessageLines(bot!.client, userId, d, 8),
+          lines: await fetchDialogMessageLines(bot!.client, userId, d, 15),
         }))
       ),
     ]);
 
-    const dialogOverviewLines = dialogs.slice(0, 50).map((d) => {
+    // 3. Proactively detect things the user might not know / might have missed:
+    //    - Unanswered incoming chats (other person wrote last and hasn't been replied to)
+    //    - Unread chats with counts
+    //    - Urgent / money / deadline / order / phone signals across recent messages
+    const unansweredChats = dialogs
+      .filter((d) => (d.chatType === 'shaxsiy' || d.chatType === 'guruh') && !d.lastOut && d.lastText)
+      .slice(0, 12)
+      .map(
+        (d) =>
+          `- ${d.title} (${d.chatType}${d.username ? `, ${d.username}` : ''}${d.unreadCount > 0 ? `, O‘QILMAGAN: ${d.unreadCount}` : ''}) [${d.lastDateLabel}]: "${d.lastText.slice(0, 160)}"`
+      );
+
+    const IMPORTANT_SIGNAL_RE =
+      /(pul|to['‘’]?lov|narx|summa|dollar|\$|so['‘’]?m|karta|hisob|avans|buyurtma|zakaz|klient|mijoz|shartnoma|ertaga|bugun|soat|uchrashuv|muddat|deadline|shoshilinch|tezkor|muammo|xato|bekor|shikoyat|\+998\d{7,9})/i;
+    const detectedSignals: string[] = [];
+    for (const item of [...matchedDetails, ...recentDetails]) {
+      for (const line of item.lines) {
+        if (IMPORTANT_SIGNAL_RE.test(line)) {
+          detectedSignals.push(`- ${item.dialog.title}: ${line.trim()}`);
+          if (detectedSignals.length >= 25) break;
+        }
+      }
+      if (detectedSignals.length >= 25) break;
+    }
+
+    const dialogOverviewLines = dialogs.slice(0, 60).map((d) => {
       const handle = d.username ? `, ${d.username}` : '';
       const unread = d.unreadCount > 0 ? `, O‘QILMAGAN: ${d.unreadCount}` : '';
-      const dir = d.lastOut ? 'Men/Javlon' : 'Suhbatdosh';
-      const snippet = d.lastText ? ` | oxirgi (${dir}): "${d.lastText.slice(0, 140)}"` : '';
+      const dir = d.lastOut ? 'Men/Javlon' : 'Suhbatdosh (JAVOBSIZ)';
+      const snippet = d.lastText ? ` | oxirgi (${dir}): "${d.lastText.slice(0, 160)}"` : '';
       return `- ${d.title} (${d.chatType}${handle}${unread}) [${d.lastDateLabel}]${snippet}`;
     });
 
     const sections: string[] = [
       `=== JONLI TELEGRAM AKKAUNT MA’LUMOTLARI (TO‘G‘RIDAN-TO‘G‘RI TELEGRAMDAN) ===`,
-      `Jami yuklangan dialoglar: ${dialogs.length} ta (shaxsiy: ${dialogs.filter((d) => d.chatType === 'shaxsiy').length}, guruh: ${dialogs.filter((d) => d.chatType === 'guruh').length}, kanal: ${dialogs.filter((d) => d.chatType === 'kanal').length}, bot: ${dialogs.filter((d) => d.chatType === 'bot').length}) | O‘qilmagan chatlar: ${unreadChats.length} ta`,
+      `Jami yuklangan dialoglar: ${dialogs.length} ta (shaxsiy: ${dialogs.filter((d) => d.chatType === 'shaxsiy').length}, guruh: ${dialogs.filter((d) => d.chatType === 'guruh').length}, kanal: ${dialogs.filter((d) => d.chatType === 'kanal').length}, bot: ${dialogs.filter((d) => d.chatType === 'bot').length}) | O‘qilmagan chatlar: ${unreadChats.length} ta | Javobsiz qolgan chatlar: ${unansweredChats.length} ta`,
       '',
       'Barcha faol Telegram dialoglari (eng yangilaridan boshlab):',
       dialogOverviewLines.length > 0 ? dialogOverviewLines.join('\n') : '- dialoglar topilmadi',
     ];
 
+    if (unansweredChats.length > 0) {
+      sections.push(
+        '',
+        'E’TIBOR: Javob berilmagan / oxirgi xabarni suhbatdosh yozgan chatlar (foydalanuvchi ko‘rmagan bo‘lishi mumkin):',
+        unansweredChats.join('\n')
+      );
+    }
+
+    if (detectedSignals.length > 0) {
+      sections.push(
+        '',
+        'MUHIM SIGNALLAR (pul, to‘lov, buyurtma, muddat, uchrashuv, telefon raqam, shoshilinch yoki muammo):',
+        detectedSignals.join('\n')
+      );
+    }
+
     if (matchedDetails.length > 0) {
-      sections.push('', 'Savolingizga mos topilgan Telegram chatlarining batafsil yozishmalari:');
+      sections.push('', 'Savolingizga mos topilgan Telegram chatlarining TO‘LIQ yozishmalari (oxirgi 40 tagacha):');
       for (const item of matchedDetails) {
         const d = item.dialog;
         sections.push(
@@ -1761,7 +1802,7 @@ export async function fetchLiveTelegramContextForQuery(
     }
 
     if (recentDetails.length > 0) {
-      sections.push('', 'Eng so‘nggi shaxsiy va guruh yozishmalari (jonli Telegram tarixi):');
+      sections.push('', 'Eng so‘nggi shaxsiy va guruh yozishmalari (oxirgi 15 tadan jonli Telegram tarixi):');
       for (const item of recentDetails) {
         const d = item.dialog;
         sections.push(
