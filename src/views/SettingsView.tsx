@@ -10,11 +10,9 @@ import {
   EyeOff,
   Loader2,
   Lock,
-  Mic,
   Phone,
   Play,
   RefreshCw,
-  Save,
   Send,
   ShieldCheck,
   Square,
@@ -22,14 +20,11 @@ import {
 } from 'lucide-react';
 import type { UserIntegrationsMap } from '../types';
 import {
-  fetchElevenLabsSettings,
   fetchUserIntegrations,
-  saveElevenLabsSettings,
   telegramControl,
   telegramSendCode,
   telegramVerifyCode,
   telegramVerifyPassword,
-  testElevenLabsSettings,
 } from '../services/api';
 
 type LoginStep = 'phone' | 'code' | 'password';
@@ -1012,213 +1007,8 @@ export function SettingsView({
             </div>
           </section>
         </div>
-
-        {/* ElevenLabs Speech-to-Text (STT) Settings Card */}
-        <ElevenLabsSttCard />
       </div>
     </div>
-  );
-}
-
-function ElevenLabsSttCard() {
-  const [loading, setLoading] = useState(true);
-  const [isConfigured, setIsConfigured] = useState(false);
-  const [maskedKey, setMaskedKey] = useState('');
-  const [sttModel, setSttModel] = useState('scribe_v1');
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  const [showKey, setShowKey] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [feedback, setFeedback] = useState<FeedbackState | null>(null);
-
-  const loadSettings = useCallback(async () => {
-    setLoading(true);
-    const res = await fetchElevenLabsSettings();
-    if (res.ok) {
-      setIsConfigured(res.isConfigured);
-      setMaskedKey(res.maskedKey);
-      setSttModel(res.sttModel || 'scribe_v1');
-    }
-    setLoading(false);
-  }, []);
-
-  useEffect(() => {
-    void loadSettings();
-  }, [loadSettings]);
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = apiKeyInput.trim();
-    if (!trimmed && !isConfigured) {
-      setFeedback({ tone: 'warning', message: 'Saqlash uchun ElevenLabs API kalitini kiriting.' });
-      return;
-    }
-    setSaving(true);
-    setFeedback(null);
-    const res = await saveElevenLabsSettings({
-      ...(trimmed ? { apiKey: trimmed } : {}),
-      sttModel,
-    });
-    setSaving(false);
-    if (!res.ok) {
-      setFeedback({ tone: 'error', message: res.message || 'Saqlashda xatolik yuz berdi.' });
-      return;
-    }
-    setIsConfigured(res.isConfigured);
-    setMaskedKey(res.maskedKey);
-    setSttModel(res.sttModel);
-    setApiKeyInput('');
-    setShowKey(false);
-    setFeedback({
-      tone: 'success',
-      message: res.message || 'ElevenLabs STT sozlamalari DB ga saqlandi.',
-    });
-  };
-
-  const handleTest = async () => {
-    setTesting(true);
-    setFeedback(null);
-    const candidate = apiKeyInput.trim() || undefined;
-    const res = await testElevenLabsSettings(candidate);
-    setTesting(false);
-    setFeedback({
-      tone: res.ok ? 'success' : 'error',
-      message: res.message,
-    });
-  };
-
-  return (
-    <section
-      className="settings-stagger mt-6 relative overflow-hidden rounded-[22px] border border-[#243242] bg-[#17212B]/90 p-6 sm:p-7 shadow-[0_18px_48px_-24px_rgba(0,0,0,0.75)]"
-      style={{ animationDelay: '210ms' }}
-    >
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex items-start gap-4">
-          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#2AABEE]/15 text-[#2AABEE] ring-1 ring-[#2AABEE]/30">
-            <Mic className="h-6 w-6" />
-          </div>
-          <div>
-            <h3 className="font-display text-lg font-bold tracking-tight text-slate-100">
-              Ovozni tanish (ElevenLabs STT)
-            </h3>
-            <p className="mt-1 text-sm leading-relaxed text-[#8E9AA7]">
-              Barcha 4 ta agent bilan ovozli muloqotda foydalanuvchi nutqini matnga aylantirish uchun ishlatiladi.
-            </p>
-          </div>
-        </div>
-
-        <span
-          className={`inline-flex shrink-0 items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold ${
-            loading
-              ? 'border-slate-700 bg-slate-800/70 text-slate-400'
-              : isConfigured
-                ? 'border-[#22C55E]/35 bg-[#22C55E]/12 text-[#86EFAC]'
-                : 'border-[#F59E0B]/35 bg-[#F59E0B]/12 text-[#FDE68A]'
-          }`}
-        >
-          <span
-            className={`h-2 w-2 rounded-full ${
-              loading ? 'bg-slate-400' : isConfigured ? 'bg-[#4ADE80]' : 'bg-[#FBBF24]'
-            }`}
-          />
-          {loading
-            ? 'Tekshirilmoqda…'
-            : isConfigured
-              ? `Ulangan: ${maskedKey || '••••'}`
-              : 'Sozlanmagan'}
-        </span>
-      </div>
-
-      <form onSubmit={handleSave} className="mt-5 space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-          <div className="sm:col-span-8 space-y-1.5">
-            <label
-              htmlFor="elevenlabs-api-key"
-              className="block text-xs font-medium text-[#8E9AA7]"
-            >
-              ElevenLabs API kaliti (DB da shifrlangan holda saqlanadi)
-            </label>
-            <div className="relative">
-              <input
-                id="elevenlabs-api-key"
-                type={showKey ? 'text' : 'password'}
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder={
-                  isConfigured
-                    ? `Yangi kalit kiriting (joriy: ${maskedKey})`
-                    : 'sk_... ElevenLabs API kalitini kiriting'
-                }
-                autoComplete="off"
-                className="h-11 w-full rounded-[14px] border border-[#243242] bg-[#0E1621] pl-3.5 pr-11 font-mono text-sm text-slate-100 placeholder:text-[#5B6B7C] focus:border-[#2AABEE] focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setShowKey((prev) => !prev)}
-                aria-label={showKey ? 'Kalitni yashirish' : 'Kalitni ko‘rsatish'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-[#8E9AA7] hover:bg-white/5 hover:text-slate-100"
-              >
-                {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
-            </div>
-          </div>
-
-          <div className="sm:col-span-4 space-y-1.5">
-            <label
-              htmlFor="elevenlabs-stt-model"
-              className="block text-xs font-medium text-[#8E9AA7]"
-            >
-              STT Modeli
-            </label>
-            <select
-              id="elevenlabs-stt-model"
-              value={sttModel}
-              onChange={(e) => setSttModel(e.target.value)}
-              className="h-11 w-full rounded-[14px] border border-[#243242] bg-[#0E1621] px-3.5 font-mono text-sm text-slate-100 focus:border-[#2AABEE] focus:outline-none"
-            >
-              <option value="scribe_v1">scribe_v1 (Tavsiya etiladi)</option>
-              <option value="scribe_v1_experimental">scribe_v1_experimental</option>
-              <option value="scribe_v2">scribe_v2</option>
-            </select>
-          </div>
-        </div>
-
-        {feedback && <FeedbackBanner feedback={feedback} />}
-
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <p className="text-xs text-[#6E7F91]">
-            Kalit kiritilmasa yoki limiti tugasa, tizim avtomatik Gemini STT zaxirasiga o‘tadi.
-          </p>
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              disabled={testing || saving || (!isConfigured && !apiKeyInput.trim())}
-              onClick={() => void handleTest()}
-              className="inline-flex h-10 items-center gap-2 rounded-[12px] border border-[#2D3E52] bg-[#1E2C3A] px-4 text-xs font-semibold text-slate-200 transition hover:bg-[#253647] disabled:opacity-50"
-            >
-              {testing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <ShieldCheck className="h-3.5 w-3.5 text-[#2AABEE]" />
-              )}
-              Tekshirish (Test)
-            </button>
-            <button
-              type="submit"
-              disabled={saving || testing}
-              className="inline-flex h-10 items-center gap-2 rounded-[12px] bg-[#2AABEE] px-4 text-xs font-semibold text-white shadow-sm shadow-[#2AABEE]/25 transition hover:bg-[#229ED9] disabled:opacity-50"
-            >
-              {saving ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Save className="h-3.5 w-3.5" />
-              )}
-              Saqlash
-            </button>
-          </div>
-        </div>
-      </form>
-    </section>
   );
 }
 

@@ -10,7 +10,7 @@ import {
   upsertEnvVariable,
 } from '../db/envVariablesStore.ts';
 import { appendDiagnosticLog } from '../db/agentSecrets.ts';
-import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
+import type { AuthRequest } from '../middleware/auth.ts';
 import {
   getElevenLabsSttStatus,
   saveElevenLabsSttSettings,
@@ -208,36 +208,8 @@ export function registerEnvRoutes(app: Express): void {
     }
   });
 
-  // Allow either external Admin Panel Bearer/X-Admin-Token OR logged-in Settings UI session
-  const requireAdminOrSession = (req: AuthRequest, res: Response, next: NextFunction): void => {
-    const configuredToken = (
-      getGlobalEnvValueSync('ADMIN_API_TOKEN') ||
-      getServerConfig().admin?.apiToken ||
-      ''
-    ).trim();
-    const headerToken =
-      typeof req.headers['x-admin-token'] === 'string'
-        ? req.headers['x-admin-token'].trim()
-        : '';
-    const authHeader = req.headers.authorization;
-    const bearerToken =
-      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-        ? authHeader.slice(7).trim()
-        : '';
-    const suppliedToken = headerToken || bearerToken;
-    if (
-      configuredToken &&
-      suppliedToken &&
-      timingSafeEqual(sha256Digest(suppliedToken), sha256Digest(configuredToken))
-    ) {
-      next();
-      return;
-    }
-    void requireAuth(req, res, next);
-  };
-
-  // --- ElevenLabs Speech-to-Text (scribe_v1) Admin Settings ---
-  app.get('/api/admin/settings/elevenlabs', requireAdminOrSession, async (_req: AuthRequest, res: Response) => {
+  // --- ElevenLabs Speech-to-Text (scribe_v1) Admin-Only Settings ---
+  app.get('/api/admin/settings/elevenlabs', requireAdminAccess, async (_req: AuthRequest, res: Response) => {
     try {
       const status = await getElevenLabsSttStatus();
       res.json({ ok: true, ...status });
@@ -249,7 +221,7 @@ export function registerEnvRoutes(app: Express): void {
     }
   });
 
-  app.put('/api/admin/settings/elevenlabs', requireAdminOrSession, async (req: AuthRequest, res: Response) => {
+  app.put('/api/admin/settings/elevenlabs', requireAdminAccess, async (req: AuthRequest, res: Response) => {
     const body = (req.body || {}) as { apiKey?: unknown; sttModel?: unknown };
     const apiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
     const sttModel = typeof body.sttModel === 'string' ? body.sttModel : undefined;
@@ -287,7 +259,7 @@ export function registerEnvRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/admin/settings/elevenlabs/test', requireAdminOrSession, async (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/settings/elevenlabs/test', requireAdminAccess, async (req: AuthRequest, res: Response) => {
     const body = (req.body || {}) as { apiKey?: unknown };
     const apiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
     try {

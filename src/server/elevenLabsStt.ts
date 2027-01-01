@@ -5,7 +5,6 @@ import {
   upsertEnvVariable,
 } from '../db/envVariablesStore.ts';
 import { appendDiagnosticLog } from '../db/agentSecrets.ts';
-import { transcribeUzbekAudio } from './uzbekTts.ts';
 
 export const DEFAULT_ELEVENLABS_STT_MODEL = 'scribe_v1';
 export const ALLOWED_ELEVENLABS_STT_MODELS = new Set([
@@ -321,8 +320,8 @@ export async function transcribeWithElevenLabs(options: {
 
 /**
  * Unified Speech-to-Text router for ALL 4 agents (Javlon, Madina, Sardor, Aziz):
- *  1) Primary: ElevenLabs STT (`scribe_v1`, key loaded dynamically from DB)
- *  2) Automatic silent fallback: Gemini STT (`transcribeUzbekAudio`, `stt` scope)
+ * Strictly uses ElevenLabs STT (`scribe_v1`, key loaded dynamically from Admin Panel DB).
+ * NO Gemini fallback: if the key is not configured or fails, STT does not run and returns an error.
  */
 export async function transcribeSpeechWithFallback(options: {
   userId: number;
@@ -335,7 +334,7 @@ export async function transcribeSpeechWithFallback(options: {
   | {
       ok: true;
       text: string;
-      provider: 'elevenlabs' | 'gemini';
+      provider: 'elevenlabs';
       model: string;
       latencyMs: number;
     }
@@ -360,7 +359,6 @@ export async function transcribeSpeechWithFallback(options: {
           ? 'tr'
           : 'uz';
 
-  // 1. Primary: ElevenLabs Speech-to-Text
   const elRes = await transcribeWithElevenLabs({
     audioBuffer: options.audioBuffer,
     mimeType: options.mimeType,
@@ -389,33 +387,20 @@ export async function transcribeSpeechWithFallback(options: {
     return { ok: false, status: 499, message: 'So‘rov bekor qilindi.' };
   }
 
-  // 2. Automatic fallback to Gemini STT (`stt` scope) on unconfigured, 401/403, 429, 503, or network failure
-  if (!elRes.unconfigured) {
-    void appendDiagnosticLog(
-      options.userId,
-      'WARNING',
-      'stt',
-      `ElevenLabs STT xatosi (status=${elRes.status}) — Gemini STT zaxirasiga o‘tildi: ${elRes.message}`
-    );
-  }
+  const errorMessage = elRes.unconfigured
+    ? 'ElevenLabs API kaliti Admin panelda kiritilmagan. Ovozni matnga aylantirish (STT) faqat ElevenLabs kaliti kiritilganda ishlaydi.'
+    : elRes.message;
 
-  const geminiRes = await transcribeUzbekAudio({
-    userId: options.userId,
-    audioBase64: options.audioBuffer.toString('base64'),
-    mimeType: options.mimeType,
-    language: options.language,
-    signal: options.signal,
-  });
+  void appendDiagnosticLog(
+    options.userId,
+    'ERROR',
+    'stt',
+    `ElevenLabs STT ishlamadi (status=${elRes.status}, unconfigured=${Boolean(elRes.unconfigured)}): ${errorMessage}`
+  );
 
-  if (geminiRes.ok) {
-    return {
-      ok: true,
-      text: geminiRes.text,
-      provider: 'gemini',
-      model: geminiRes.model,
-      latencyMs: geminiRes.latencyMs,
-    };
-  }
-
-  return geminiRes;
+  return {
+    ok: false,
+    status: elRes.unconfigured ? 503 : elRes.status,
+    message: errorMessage,
+  };
 }
