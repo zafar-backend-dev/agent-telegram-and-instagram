@@ -112,21 +112,43 @@ function getAudioAiClient(apiKey: string): GoogleGenAI {
 
 /**
  * Delegates to the shared global round-robin Gemini API key pool
- * (`geminiKeyPool.ts`), skipping exhausted keys and respecting
- * 429 (60s) / 503 (30s) cooldown windows across BOTH LLM and TTS/STT.
+ * (`geminiKeyPool.ts`) with isolated `tts` / `stt` cooldown scopes so
+ * audio rate limits NEVER lock out Javlon's LLM chat or Telegram replies.
  */
-async function getRotatedGeminiKeyPoolForAudio(userId: number): Promise<{
+async function getRotatedGeminiKeyPoolForAudio(
+  userId: number,
+  scope: 'tts' | 'stt' = 'tts'
+): Promise<{
   keys: RotatedGeminiKey[];
   allBusyOrExhausted: boolean;
+  soonestReadyInSec: number | null;
 }> {
-  const pool = await getRotatedGeminiPool({
+  let pool = await getRotatedGeminiPool({
     userId,
+    scope,
     advanceCursor: true,
     includeCoolingFallback: false,
   });
+
+  // If all keys are in cooldown but one is about to unlock within 4s, wait briefly and retry once
+  if (
+    pool.orderedKeys.length === 0 &&
+    pool.soonestReadyInSec !== null &&
+    pool.soonestReadyInSec <= 4
+  ) {
+    await new Promise((r) => setTimeout(r, (pool.soonestReadyInSec! + 0.25) * 1000));
+    pool = await getRotatedGeminiPool({
+      userId,
+      scope,
+      advanceCursor: true,
+      includeCoolingFallback: false,
+    });
+  }
+
   return {
     keys: pool.orderedKeys,
     allBusyOrExhausted: pool.allBusyOrExhausted,
+    soonestReadyInSec: pool.soonestReadyInSec,
   };
 }
 
@@ -985,7 +1007,7 @@ async function synthesizeChunkInternal(options: {
       });
 
       if (res.ok) {
-        await recordGeminiKeySuccess(keyItem).catch(() => {});
+        await recordGeminiKeySuccess(keyItem, 'tts').catch(() => {});
         const wavMeta = inspectWavMetadata(res.audioBase64);
         const keyLabel = keyItem.label;
         void appendDiagnosticLog(
@@ -1048,7 +1070,7 @@ async function synthesizeChunkInternal(options: {
         break;
       }
 
-      const fail = await recordGeminiKeyFailure(keyItem, res.status, res.message);
+      const fail = await recordGeminiKeyFailure(keyItem, res.status, res.message, 'tts');
       if (fail.classified === 'quota') sawQuota = true;
       if (fail.classified === 'invalid') sawInvalid = true;
       if (res.timedOut || fail.classified === 'busy') sawTimeout = true;
@@ -1059,6 +1081,11 @@ async function synthesizeChunkInternal(options: {
         'tts',
         `Unary FAIL (${fail.classified}): label="${keyItem.label}" mask="${keyItem.keyMask}" httpStatus=${res.status} timedOut=${Boolean(res.timedOut)} cooldownSec=${fail.cooldownSec} err="${res.message}"`
       );
+
+      // Stop immediately on 400/404 model/request errors so we never burn all keys in the pool
+      if (fail.classified === 'request_error') {
+        break;
+      }
     }
 
     if (sawTooLong) {
@@ -1505,7 +1532,7 @@ export async function streamUzbekSpeechPcm(options: {
             keyLabel: candidate.label,
             wavMeta,
           });
-          await recordGeminiKeySuccess(candidate).catch(() => {});
+          await recordGeminiKeySuccess(candidate, 'tts').catch(() => {});
           void appendDiagnosticLog(
             options.userId,
             'SUCCESS',
@@ -1540,7 +1567,7 @@ export async function streamUzbekSpeechPcm(options: {
           );
           return { ok: false, status: 503, message: 'Server band, keyinroq urinib ko‘ring' };
         }
-        const fail = await recordGeminiKeyFailure(candidate, status, message);
+        const fail = await recordGeminiKeyFailure(candidate, status, message, 'tts');
         if (fail.classified === 'quota') {
           sawBusyOrQuota = true;
           lastStatus = 429;
@@ -1556,6 +1583,9 @@ export async function streamUzbekSpeechPcm(options: {
           'tts',
           `Live FAIL (${fail.classified}): label="${candidate.label}" mask="${candidate.keyMask}" httpStatus=${status} cooldownSec=${fail.cooldownSec} err="${lastError}"`
         );
+        if (fail.classified === 'request_error') {
+          break;
+        }
       }
     }
     return {
@@ -1628,7 +1658,7 @@ export async function transcribeUzbekAudio(options: {
   }
   const cleanMime = normalizeAudioMimeType(options.mimeType);
 
-  const pool = await getRotatedGeminiKeyPoolForAudio(options.userId);
+  const pool = await getRotatedGeminiKeyPoolForAudio(options.userId, 'stt');
   const candidates = pool.keys;
   if (candidates.length === 0) {
     return {
@@ -1681,7 +1711,7 @@ export async function transcribeUzbekAudio(options: {
         )) as { output_text?: string };
 
         const text = cleanTranscriptText(String(interaction?.output_text || ''));
-        await recordGeminiKeySuccess(candidate).catch(() => {});
+        await recordGeminiKeySuccess(candidate, 'stt').catch(() => {});
         return {
           ok: true,
           text,
@@ -1698,7 +1728,7 @@ export async function transcribeUzbekAudio(options: {
         if (status === 404 && modelName === TRANSCRIBE_MODEL) {
           continue;
         }
-        const fail = await recordGeminiKeyFailure(candidate, status, msg);
+        const fail = await recordGeminiKeyFailure(candidate, status, msg, 'stt');
         if (fail.classified === 'quota') {
           await appendDiagnosticLog(options.userId, 'WARNING', 'ai', `${candidate.label} (${candidate.keyMask}) STT limiti (429) — ${fail.cooldownSec}s cooldown, keyingi kalitga o‘tildi.`);
         } else if (fail.classified === 'busy') {

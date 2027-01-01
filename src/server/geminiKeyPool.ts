@@ -122,9 +122,33 @@ export function isInvalidOrAuthError(status: number, message: string): boolean {
   );
 }
 
-function getOrInitRuntimeHealth(fingerprint: string): RuntimeKeyHealth {
+export type GeminiKeyScope = 'llm' | 'tts' | 'stt';
+
+export function isRequestOrModelError(status: number, message: string): boolean {
+  if (isInvalidOrAuthError(status, message) || isQuotaOr429Error(status, message)) {
+    return false;
+  }
+  const m = message.toLowerCase();
+  return (
+    status === 400 ||
+    status === 404 ||
+    m.includes('invalid_argument') ||
+    m.includes('not_found') ||
+    m.includes('is not found') ||
+    m.includes('not supported for') ||
+    m.includes('unsupported model') ||
+    m.includes('unknown voice')
+  );
+}
+
+function getScopedHealthKey(fingerprint: string, scope: GeminiKeyScope): string {
+  return `${scope}:${fingerprint}`;
+}
+
+function getOrInitRuntimeHealth(fingerprint: string, scope: GeminiKeyScope = 'llm'): RuntimeKeyHealth {
   const state = getPoolState();
-  let h = state.healthByFingerprint.get(fingerprint);
+  const key = getScopedHealthKey(fingerprint, scope);
+  let h = state.healthByFingerprint.get(key);
   if (!h) {
     h = {
       state: 'active',
@@ -136,7 +160,7 @@ function getOrInitRuntimeHealth(fingerprint: string): RuntimeKeyHealth {
       lastError: '',
       lastUsedAtMs: null,
     };
-    state.healthByFingerprint.set(fingerprint, h);
+    state.healthByFingerprint.set(key, h);
   }
   return h;
 }
@@ -145,14 +169,15 @@ function resolveEffectiveState(
   runtime: RuntimeKeyHealth,
   dbStatus: string | undefined,
   dbCooldownUntil: Date | null | undefined,
-  nowMs: number
+  nowMs: number,
+  scope: GeminiKeyScope
 ): { state: PooledKeyState; cooldownUntilMs: number | null } {
   if (dbStatus === 'invalid') {
     return { state: 'exhausted', cooldownUntilMs: null };
   }
 
-  // Merge DB cooldown and runtime cooldown (use the later deadline)
-  const dbCd = dbCooldownUntil ? dbCooldownUntil.getTime() : null;
+  // Only LLM scope merges global DB cooldown so TTS/STT rate limits never lock out LLM chat
+  const dbCd = scope === 'llm' && dbCooldownUntil ? dbCooldownUntil.getTime() : null;
   const rtCd = runtime.cooldownUntilMs;
   const activeCooldown =
     dbCd && rtCd ? Math.max(dbCd, rtCd) : dbCd ?? rtCd ?? null;
@@ -190,6 +215,7 @@ function resolveEffectiveState(
  */
 export async function getRotatedGeminiPool(options: {
   userId: number;
+  scope?: GeminiKeyScope;
   advanceCursor?: boolean;
   includeCoolingFallback?: boolean;
 }): Promise<{
@@ -197,7 +223,9 @@ export async function getRotatedGeminiPool(options: {
   allPoolKeys: RotatedGeminiKey[];
   hasActiveKey: boolean;
   allBusyOrExhausted: boolean;
+  soonestReadyInSec: number | null;
 }> {
+  const scope: GeminiKeyScope = options.scope ?? 'llm';
   const nowMs = Date.now();
   const seen = new Set<string>();
   const rawPool: RotatedGeminiKey[] = [];
@@ -220,12 +248,13 @@ export async function getRotatedGeminiPool(options: {
     if (seen.has(fp)) return;
     seen.add(fp);
 
-    const rt = getOrInitRuntimeHealth(fp);
+    const rt = getOrInitRuntimeHealth(fp, scope);
     const { state, cooldownUntilMs } = resolveEffectiveState(
       rt,
       item.dbStatus,
       item.dbCooldownUntil,
-      nowMs
+      nowMs,
+      scope
     );
 
     rawPool.push({
@@ -321,6 +350,11 @@ export async function getRotatedGeminiPool(options: {
       ? [...coolingKeys]
       : [...rotatedActive];
 
+  const soonestReadyInSec =
+    coolingKeys.length > 0 && coolingKeys[0].cooldownUntilMs
+      ? Math.max(1, Math.ceil((coolingKeys[0].cooldownUntilMs - nowMs) / 1000))
+      : null;
+
   if (options.advanceCursor !== false) {
     const aiSettingsCnt = rawPool.filter((k) => k.source === 'ai_settings').length;
     const dbTableCnt = rawPool.filter((k) => k.source === 'gemini_api_keys').length;
@@ -333,8 +367,9 @@ export async function getRotatedGeminiPool(options: {
       options.userId,
       orderedKeys.length === 0 ? 'ERROR' : 'INFO',
       'tts_pool',
-      `Pool tayyor: jami=${rawPool.length} (ai_settings=${aiSettingsCnt}, gemini_api_keys=${dbTableCnt}, env=${envCnt}) ` +
+      `Pool tayyor (scope=${scope}): jami=${rawPool.length} (ai_settings=${aiSettingsCnt}, gemini_api_keys=${dbTableCnt}, env=${envCnt}) ` +
         `active=${activeKeys.length} cooldown=${coolingKeys.length} exhausted=${rawPool.length - activeKeys.length - coolingKeys.length} ` +
+        `${soonestReadyInSec !== null && activeKeys.length === 0 ? `soonestReadyInSec=${soonestReadyInSec} ` : ''}` +
         `cursor=${poolState.cursor} tartib=[${orderPreview || 'BOSH'}]`
     );
   }
@@ -344,14 +379,18 @@ export async function getRotatedGeminiPool(options: {
     allPoolKeys: rawPool,
     hasActiveKey: activeKeys.length > 0,
     allBusyOrExhausted: rawPool.length > 0 && activeKeys.length === 0,
+    soonestReadyInSec,
   };
 }
 
 /**
  * Mark a Gemini key call as successful (resets cooldown and consecutive error counters).
  */
-export async function recordGeminiKeySuccess(key: RotatedGeminiKey): Promise<void> {
-  const rt = getOrInitRuntimeHealth(key.fingerprint);
+export async function recordGeminiKeySuccess(
+  key: RotatedGeminiKey,
+  scope: GeminiKeyScope = 'llm'
+): Promise<void> {
+  const rt = getOrInitRuntimeHealth(key.fingerprint, scope);
   rt.state = 'active';
   rt.cooldownUntilMs = null;
   rt.consecutiveQuotaHits = 0;
@@ -367,12 +406,13 @@ export async function recordGeminiKeySuccess(key: RotatedGeminiKey): Promise<voi
     null,
     'SUCCESS',
     'tts_pool',
-    `Kalit muvaffaqiyatli ishladi: label="${key.label}" mask="${key.keyMask}" source=${key.source} successTotal=${rt.successCount}`
+    `Kalit muvaffaqiyatli ishladi (scope=${scope}): label="${key.label}" mask="${key.keyMask}" source=${key.source} successTotal=${rt.successCount}`
   );
 }
 
 /**
  * Mark a Gemini key call as failed according to exact rotation policy:
+ *  - 400/404 (request/model error): DO NOT cooldown key (not a key/quota issue)
  *  - 429 (quota/rate limit): cooldown 60s (or exhausted for 300s after 3 consecutive 429 hits)
  *  - 503 (busy/unavailable/timeout): cooldown 30s
  *  - 401/403 (invalid key): exhausted (permanent until admin updates)
@@ -380,10 +420,26 @@ export async function recordGeminiKeySuccess(key: RotatedGeminiKey): Promise<voi
 export async function recordGeminiKeyFailure(
   key: RotatedGeminiKey,
   status: number,
-  message: string
-): Promise<{ classified: 'quota' | 'busy' | 'invalid' | 'other'; cooldownSec: number }> {
+  message: string,
+  scope: GeminiKeyScope = 'llm'
+): Promise<{
+  classified: 'quota' | 'busy' | 'invalid' | 'request_error' | 'other';
+  cooldownSec: number;
+}> {
   const nowMs = Date.now();
-  const rt = getOrInitRuntimeHealth(key.fingerprint);
+  const rt = getOrInitRuntimeHealth(key.fingerprint, scope);
+
+  // Request/model errors (400/404) are NOT key failures — never poison the key pool!
+  if (isRequestOrModelError(status, message)) {
+    void appendDiagnosticLog(
+      null,
+      'WARNING',
+      'tts_pool',
+      `So‘rov/model xatosi (kalit cooldown qilinmadi, scope=${scope}): label="${key.label}" mask="${key.keyMask}" httpStatus=${status} err="${message.slice(0, 220)}"`
+    );
+    return { classified: 'request_error', cooldownSec: 0 };
+  }
+
   rt.errorCount += 1;
   rt.consecutiveErrors += 1;
   rt.lastUsedAtMs = nowMs;
@@ -399,7 +455,7 @@ export async function recordGeminiKeyFailure(
       null,
       'ERROR',
       'tts_pool',
-      `Kalit rad etildi (INVALID): label="${key.label}" mask="${key.keyMask}" source=${key.source} httpStatus=${status} err="${message.slice(0, 200)}"`
+      `Kalit rad etildi (INVALID, scope=${scope}): label="${key.label}" mask="${key.keyMask}" source=${key.source} httpStatus=${status} err="${message.slice(0, 200)}"`
     );
     return { classified: 'invalid', cooldownSec: 0 };
   }
@@ -413,14 +469,15 @@ export async function recordGeminiKeyFailure(
     rt.lastError = isRepeated
       ? `Limit tugadi (exhausted) — ${cooldownSec}s kutishda`
       : `Limit tugadi (429) — ${cooldownSec}s cooldown`;
-    if (key.dbRowId > 0) {
+    // Only persist global DB cooldown for LLM scope so TTS quota never blocks LLM chat
+    if (scope === 'llm' && key.dbRowId > 0) {
       await markGeminiKeyFailure(key.dbRowId, 'cooldown', rt.lastError, cooldownSec).catch(() => {});
     }
     void appendDiagnosticLog(
       null,
       'WARNING',
       'tts_pool',
-      `Kalit cooldown (429/QUOTA): label="${key.label}" mask="${key.keyMask}" source=${key.source} state=${rt.state} cooldownSec=${cooldownSec} err="${message.slice(0, 200)}"`
+      `Kalit cooldown (429/QUOTA, scope=${scope}): label="${key.label}" mask="${key.keyMask}" source=${key.source} state=${rt.state} cooldownSec=${cooldownSec} err="${message.slice(0, 200)}"`
     );
     return { classified: 'quota', cooldownSec };
   }
@@ -430,31 +487,31 @@ export async function recordGeminiKeyFailure(
     rt.state = 'cooldown';
     rt.cooldownUntilMs = nowMs + cooldownSec * 1000;
     rt.lastError = `Server band (503) — ${cooldownSec}s cooldown`;
-    if (key.dbRowId > 0) {
+    if (scope === 'llm' && key.dbRowId > 0) {
       await markGeminiKeyFailure(key.dbRowId, 'cooldown', rt.lastError, cooldownSec).catch(() => {});
     }
     void appendDiagnosticLog(
       null,
       'WARNING',
       'tts_pool',
-      `Kalit cooldown (503/BUSY): label="${key.label}" mask="${key.keyMask}" source=${key.source} cooldownSec=${cooldownSec} err="${message.slice(0, 200)}"`
+      `Kalit cooldown (503/BUSY, scope=${scope}): label="${key.label}" mask="${key.keyMask}" source=${key.source} cooldownSec=${cooldownSec} err="${message.slice(0, 200)}"`
     );
     return { classified: 'busy', cooldownSec };
   }
 
-  // Other transient upstream error: short 30s cooldown so next key is tried immediately
-  const cooldownSec = COOLDOWN_503_SEC;
+  // Other transient upstream error: short 15s cooldown (scoped) so next key is tried immediately
+  const cooldownSec = 15;
   rt.state = 'cooldown';
   rt.cooldownUntilMs = nowMs + cooldownSec * 1000;
   rt.lastError = message.slice(0, 180) || 'Vaqtincha xatolik';
-  if (key.dbRowId > 0) {
+  if (scope === 'llm' && key.dbRowId > 0) {
     await markGeminiKeyFailure(key.dbRowId, 'cooldown', rt.lastError, cooldownSec).catch(() => {});
   }
   void appendDiagnosticLog(
     null,
     'WARNING',
     'tts_pool',
-    `Kalit cooldown (OTHER): label="${key.label}" mask="${key.keyMask}" source=${key.source} httpStatus=${status} cooldownSec=${cooldownSec} err="${message.slice(0, 200)}"`
+    `Kalit cooldown (OTHER, scope=${scope}): label="${key.label}" mask="${key.keyMask}" source=${key.source} httpStatus=${status} cooldownSec=${cooldownSec} err="${message.slice(0, 200)}"`
   );
   return { classified: 'other', cooldownSec };
 }
