@@ -1383,7 +1383,7 @@ Faqat berilgan real ma’lumotlarga tayan, hech narsani to‘qima.`
         empLang === 'uz'
           ? `Til va uslub: faqat sof, adabiy o‘zbek tilida (lotin yozuvida) tabiiy va hurmatli ohangda javob ber. Oddiy salom-alikda qisqa bo‘l, lekin chat yoki Telegram tahlili so‘ralganda hech narsani qisqartirmay, yuqoridagi 4 qism bo‘yicha to‘liq va mukammal tahlil ber.`
           : `Javob tili: ${langName}. Be concise for casual chat, and provide a complete 4-part deep analysis (direct answer, full context, hidden/missed details, and recommended action) whenever asked about any chat or Telegram.`,
-        isJavlon ? `\n--- Tizim va jonli Telegram holati ---\n${contextText.slice(0, 32000)}` : '',
+        isJavlon ? `\n--- Tizim va jonli Telegram holati ---\n${contextText.slice(0, 60000)}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -1607,7 +1607,7 @@ Faqat berilgan real ma’lumotlarga tayan, hech narsani to‘qima.`
 - Oddiy salom-alikda qisqa (1–2 jumla) bo‘l, lekin foydalanuvchi Telegram chatlari, suhbatdoshlar yoki hisobot haqida so‘rasa, hech narsani qisqartirmay, so‘ralgan ma’lumotlarni ham, foydalanuvchi bilmagan/ko‘rmagan muhim signallarni ham to‘liq tahlil qilib ber.
 - Foydalanuvchi — kompaniya egasi ("xo‘jayin"). Hurmat bilan, lekin iliq va erkin gaplash.`
           : `Speak naturally like a real friendly human teammate with zero markdown. Be concise for casual chat, and provide a complete 4-part deep analysis (direct answer, full context, hidden/missed details, and recommended action) whenever asked about Telegram chats.`,
-        isJavlon ? `\n--- Hozirgi jonli Telegram va tizim holati ---\n${contextText.slice(0, 32000)}` : '',
+        isJavlon ? `\n--- Hozirgi jonli Telegram va tizim holati ---\n${contextText.slice(0, 60000)}` : '',
       ]
         .filter(Boolean)
         .join('\n');
